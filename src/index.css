@@ -1,0 +1,464 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #ffeaf2;
+    color: #3b1724;
+    overscroll-behavior-y: contain;
+  }
+}
+
+/* Hiệu ứng chạy chữ ngang mượt mà bằng GPU (transform: translate3d) */
+@keyframes marquee-scroll-left {
+  0% {
+    transform: translate3d(0%, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes marquee-scroll-right {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0%, 0, 0);
+  }
+}
+
+/* Hiệu ứng rung nhẹ khi nhập sai mật khẩu 4 số */
+@keyframes pin-shake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  18% {
+    transform: translate3d(-8px, 0, 0);
+  }
+  36% {
+    transform: translate3d(8px, 0, 0);
+  }
+  54% {
+    transform: translate3d(-6px, 0, 0);
+  }
+  72% {
+    transform: translate3d(6px, 0, 0);
+  }
+  90% {
+    transform: translate3d(-3px, 0, 0);
+  }
+}
+
+/* Hiệu ứng trái tim nền bay lơ lửng lên nhẹ nhàng */
+@keyframes heart-float-up {
+  0% {
+    transform: translate3d(0, 12vh, 0) rotate(-6deg) scale(0.85);
+    opacity: 0;
+  }
+  15% {
+    opacity: var(--heart-opacity, 0.35);
+  }
+  50% {
+    transform: translate3d(var(--drift-x, 18px), -45vh, 0) rotate(8deg) scale(1);
+    opacity: var(--heart-opacity, 0.35);
+  }
+  85% {
+    opacity: var(--heart-opacity, 0.35);
+  }
+  100% {
+    transform: translate3d(calc(var(--drift-x, 18px) * -0.6), -112vh, 0) rotate(-10deg) scale(0.9);
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng trái tim nền rơi nhẹ dịu dàng */
+@keyframes heart-fall-down {
+  0% {
+    transform: translate3d(0, -14vh, 0) rotate(6deg) scale(0.9);
+    opacity: 0;
+  }
+  15% {
+    opacity: var(--heart-opacity, 0.3);
+  }
+  50% {
+    transform: translate3d(var(--drift-x, -16px), 48vh, 0) rotate(-8deg) scale(1.04);
+    opacity: var(--heart-opacity, 0.3);
+  }
+  85% {
+    opacity: var(--heart-opacity, 0.3);
+  }
+  100% {
+    transform: translate3d(calc(var(--drift-x, -16px) * 0.5), 112vh, 0) rotate(10deg) scale(0.88);
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng trái tim nền tỏa sáng lơ lửng tại chỗ */
+@keyframes heart-glow-pulse {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(0.92);
+    opacity: 0.16;
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) scale(1.1);
+    opacity: 0.42;
+  }
+}
+
+/* Hiệu ứng bung chùm trái tim tại tọa độ chạm/nhấp (GPU compositor) */
+@keyframes heart-burst-particle {
+  0% {
+    transform: translate3d(-50%, -50%, 0) scale(0.35) rotate(0deg);
+    opacity: 0.98;
+  }
+  28% {
+    transform: translate3d(calc(-50% + var(--tx) * 0.48), calc(-50% + var(--ty) * 0.48), 0)
+      scale(var(--peak-scale, 1.15)) rotate(calc(var(--rot, 18deg) * 0.5));
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(calc(-50% + var(--tx)), calc(-50% + var(--ty) - 24px), 0)
+      scale(0.55) rotate(var(--rot, 18deg));
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng cánh hoa đào / hoa hồng rơi nhẹ đung đưa */
+@keyframes petal-fall {
+  0% {
+    transform: translate3d(0, -10vh, 0) rotate(0deg) rotateX(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--petal-opacity, 0.36);
+  }
+  50% {
+    transform: translate3d(var(--petal-drift, 32px), 52vh, 0) rotate(140deg) rotateX(45deg);
+    opacity: var(--petal-opacity, 0.36);
+  }
+  88% {
+    opacity: var(--petal-opacity, 0.32);
+  }
+  100% {
+    transform: translate3d(calc(var(--petal-drift, 32px) * -0.5), 112vh, 0) rotate(290deg) rotateX(0deg);
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng vệt sao băng lướt chậm thưa thớt trên nền trời hồng */
+@keyframes shooting-star-glide {
+  0%,
+  72% {
+    transform: translate3d(0, 0, 0) rotate(var(--star-angle, 24deg)) scaleX(0.35);
+    opacity: 0;
+  }
+  78% {
+    opacity: 0.78;
+    transform: translate3d(6vw, 3vh, 0) rotate(var(--star-angle, 24deg)) scaleX(1);
+  }
+  92% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(42vw, 22vh, 0) rotate(var(--star-angle, 24deg)) scaleX(0.7);
+    opacity: 0;
+  }
+}
+
+/* Vòng sáng tỏa nhẹ khi chạm đúp bung chùm trái tim lớn */
+@keyframes burst-glow-ring {
+  0% {
+    transform: translate3d(-50%, -50%, 0) scale(0.25);
+    opacity: 0.85;
+  }
+  55% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(-50%, -50%, 0) scale(1.65);
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng chuyển ảnh kiểu thước phim 3D: mờ dần đan xen có chiều sâu + Ken Burns zoom cực chậm */
+@keyframes film-crossfade-in {
+  0% {
+    opacity: 0;
+    transform: perspective(900px) translate3d(0, 8px, -34px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(900px) translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes film-crossfade-out {
+  0% {
+    opacity: 1;
+    transform: perspective(900px) translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: perspective(900px) translate3d(0, -6px, -46px) scale(0.96);
+  }
+}
+
+/* Hiệu ứng hào quang ấm áp nhịp đập nhẹ quanh viền khung ảnh */
+@keyframes aura-breathe {
+  0%,
+  100% {
+    transform: scale(0.97);
+    opacity: 0.62;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.94;
+  }
+}
+
+@keyframes aura-orbit-glow {
+  0%,
+  100% {
+    transform: scale(0.99) rotate(0deg);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.035) rotate(180deg);
+    opacity: 0.82;
+  }
+}
+
+@keyframes ken-burns-zoom-in {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.075) translate3d(-0.6%, -0.4%, 0);
+  }
+}
+
+@keyframes ken-burns-zoom-out {
+  0% {
+    transform: scale(1.07) translate3d(0.5%, -0.3%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes climax-message-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Hiệu ứng nhịp đập nhẹ và phát sáng dịu dàng cho dòng chữ cố định hai bên khung ảnh */
+@keyframes love-gentle-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.045);
+    opacity: 1;
+  }
+}
+
+/* Hiệu ứng mặt nước phản chiếu gợn sóng lung linh dưới đáy khung ảnh */
+@keyframes water-reflection-sway {
+  0%,
+  100% {
+    transform: scaleY(-1) scaleX(1.01) skewX(-1.2deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scaleY(-0.95) scaleX(1.03) skewX(1.2deg) translate3d(0, 1.5px, 0);
+  }
+}
+
+@keyframes water-caustic-glide {
+  0% {
+    transform: translate3d(-14%, 0, 0);
+    opacity: 0.48;
+  }
+  50% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(14%, 0, 0);
+    opacity: 0.48;
+  }
+}
+
+/* Hiệu ứng dải ánh sáng mảnh nối nhẹ từ chữ cố định vào khung ảnh */
+@keyframes light-thread-flow {
+  0% {
+    stroke-dashoffset: 64;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-pin-shake {
+  animation: pin-shake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+.animate-heart-up {
+  will-change: transform, opacity;
+  animation-name: heart-float-up;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.animate-heart-down {
+  will-change: transform, opacity;
+  animation-name: heart-fall-down;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.animate-heart-glow {
+  will-change: transform, opacity;
+  animation-name: heart-glow-pulse;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+.animate-petal-fall {
+  will-change: transform, opacity;
+  animation-name: petal-fall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.animate-shooting-star {
+  will-change: transform, opacity;
+  animation-name: shooting-star-glide;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-iteration-count: infinite;
+}
+
+.animate-burst-glow {
+  will-change: transform, opacity;
+  animation: burst-glow-ring 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-heart-burst {
+  will-change: transform, opacity;
+  animation-name: heart-burst-particle;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  animation-fill-mode: forwards;
+}
+
+.animate-film-in {
+  animation: film-crossfade-in 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-film-out {
+  animation: film-crossfade-out 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-ken-burns-in {
+  will-change: transform;
+  animation: ken-burns-zoom-in 18s ease-in-out infinite alternate;
+}
+
+.animate-ken-burns-out {
+  will-change: transform;
+  animation: ken-burns-zoom-out 18s ease-in-out infinite alternate;
+}
+
+.animate-climax-enter {
+  animation: climax-message-enter 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-aura-breathe {
+  will-change: transform, opacity;
+  animation: aura-breathe 3.8s ease-in-out infinite;
+}
+
+.animate-aura-orbit {
+  will-change: transform, opacity;
+  animation: aura-orbit-glow 14s ease-in-out infinite;
+}
+
+.animate-love-pulse {
+  will-change: transform, opacity;
+  animation: love-gentle-pulse 2.6s ease-in-out infinite;
+}
+
+.animate-water-sway {
+  will-change: transform;
+  animation: water-reflection-sway 4.4s ease-in-out infinite;
+}
+
+.animate-water-caustic {
+  will-change: transform, opacity;
+  animation: water-caustic-glide 5.2s ease-in-out infinite alternate;
+}
+
+.animate-light-thread {
+  stroke-dasharray: 18 46;
+  animation: light-thread-flow 3.6s linear infinite;
+}
+
+.marquee-track-left {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation-name: marquee-scroll-left;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.marquee-track-right {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation-name: marquee-scroll-right;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.marquee-paused {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marquee-track-left,
+  .marquee-track-right {
+    animation-duration: 120s !important;
+  }
+  .animate-heart-up,
+  .animate-heart-down,
+  .animate-heart-glow,
+  .animate-petal-fall,
+  .animate-shooting-star,
+  .animate-love-pulse,
+  .animate-aura-breathe,
+  .animate-aura-orbit,
+  .animate-water-sway,
+  .animate-water-caustic,
+  .animate-light-thread,
+  .animate-ken-burns-in,
+  .animate-ken-burns-out,
+  .animate-pin-shake {
+    animation: none;
+  }
+}

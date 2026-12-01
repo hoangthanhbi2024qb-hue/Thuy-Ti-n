@@ -1,0 +1,186 @@
+/**
+ * Bộ tổng hợp giai điệu piano/harp nhẹ nhàng bằng Web Audio API
+ * Kết hợp bộ phân tích nhịp điệu (AnalyserNode) cho cả nhạc nền mặc định và file nhạc tải lên,
+ * giúp viền hào quang khung ảnh phập phồng mượt mà theo từng nhịp nhạc.
+ */
+class GentleAmbientPlayer {
+  private ctx: AudioContext | null = null;
+  private timerId: number | null = null;
+  private masterGain: GainNode | null = null;
+  private synthAnalyser: AnalyserNode | null = null;
+  private elementAnalyser: AnalyserNode | null = null;
+  private connectedAudioElements = new WeakSet<HTMLAudioElement>();
+  private freqBuffer: Uint8Array<ArrayBuffer> | null = null;
+  private step = 0;
+  private isPlaying = false;
+  private lastNoteTimeMs = 0;
+
+  // Chuỗi hợp âm lãng mạn Fmaj7 -> G6 -> Em7 -> Am9 (tần số Hz)
+  private readonly chords: number[][] = [
+    [349.23, 440.0, 523.25, 659.25], // Fmaj7
+    [392.0, 493.88, 587.33, 659.25], // G6
+    [329.63, 392.0, 493.88, 587.33], // Em7
+    [220.0, 329.63, 440.0, 493.88], // Am9
+  ];
+
+  private ensureContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!this.ctx) {
+      this.ctx = new AudioCtx();
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = 0.16;
+
+      this.synthAnalyser = this.ctx.createAnalyser();
+      this.synthAnalyser.fftSize = 64;
+      this.synthAnalyser.smoothingTimeConstant = 0.78;
+
+      this.masterGain.connect(this.synthAnalyser);
+      this.synthAnalyser.connect(this.ctx.destination);
+
+      this.freqBuffer = new Uint8Array(new ArrayBuffer(this.synthAnalyser.frequencyBinCount));
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    return this.ctx;
+  }
+
+  /**
+   * Kết nối thẻ <audio> tùy chỉnh vào Web Audio AnalyserNode để đọc nhịp điệu thực tế.
+   * Chỉ gọi an toàn 1 lần cho mỗi phần tử <audio>.
+   */
+  public attachAudioElement(audioEl: HTMLAudioElement | null): void {
+    if (!audioEl || this.connectedAudioElements.has(audioEl)) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    try {
+      const source = ctx.createMediaElementSource(audioEl);
+      if (!this.elementAnalyser) {
+        this.elementAnalyser = ctx.createAnalyser();
+        this.elementAnalyser.fftSize = 64;
+        this.elementAnalyser.smoothingTimeConstant = 0.76;
+        this.elementAnalyser.connect(ctx.destination);
+      }
+      source.connect(this.elementAnalyser);
+      this.connectedAudioElements.add(audioEl);
+      if (!this.freqBuffer) {
+        this.freqBuffer = new Uint8Array(new ArrayBuffer(this.elementAnalyser.frequencyBinCount));
+      }
+    } catch {
+      // Nếu trình duyệt hạn chế MediaElementSource trên nguồn phát hiện tại, sẽ dùng nhịp dự phòng mượt mà
+    }
+  }
+
+  private playNote(freq: number, duration = 2.6): void {
+    const ctx = this.ctx;
+    const master = this.masterGain;
+    if (!ctx || !master) return;
+
+    this.lastNoteTimeMs = performance.now();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const subOsc = ctx.createOscillator();
+    const noteGain = ctx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+
+    subOsc.type = 'triangle';
+    subOsc.frequency.setValueAtTime(freq * 2, now);
+
+    const subGain = ctx.createGain();
+    subGain.gain.setValueAtTime(0.08, now);
+
+    noteGain.gain.setValueAtTime(0.0001, now);
+    noteGain.gain.exponentialRampToValueAtTime(0.28, now + 0.08);
+    noteGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    osc.connect(noteGain);
+    subOsc.connect(subGain);
+    subGain.connect(noteGain);
+    noteGain.connect(master);
+
+    osc.start(now);
+    subOsc.start(now);
+    osc.stop(now + duration + 0.05);
+    subOsc.stop(now + duration + 0.05);
+  }
+
+  public start(): void {
+    if (this.isPlaying) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    this.isPlaying = true;
+    const tick = () => {
+      if (!this.isPlaying) return;
+      const chordIndex = Math.floor(this.step / 4) % this.chords.length;
+      const noteIndex = this.step % 4;
+      const freq = this.chords[chordIndex][noteIndex];
+      this.playNote(freq, noteIndex === 0 ? 3.2 : 2.4);
+      this.step += 1;
+    };
+
+    tick();
+    this.timerId = window.setInterval(tick, 750);
+  }
+
+  public stop(): void {
+    this.isPlaying = false;
+    if (this.timerId !== null) {
+      window.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+  }
+
+  /**
+   * Trả về mức năng lượng âm thanh chuẩn hóa trong khoảng [0, 1] cho hiệu ứng Audio-Reactive Glow.
+   * Luôn có cơ chế nhịp điệu dự phòng dịu êm khi người dùng tắt tiếng hoặc trình duyệt chưa giải phóng audio.
+   */
+  public getBeatLevel(
+    nowMs: number,
+    isStagePlaying: boolean,
+    isMuted: boolean,
+    audioEl: HTMLAudioElement | null
+  ): number {
+    if (!isStagePlaying) return 0;
+
+    if (!isMuted && this.freqBuffer) {
+      const customPlaying = Boolean(audioEl && !audioEl.paused && audioEl.readyState >= 2);
+      const activeAnalyser = customPlaying ? this.elementAnalyser : this.synthAnalyser;
+
+      if (activeAnalyser) {
+        activeAnalyser.getByteFrequencyData(this.freqBuffer);
+        // Tập trung vào dải âm trầm & trung ấm (bins 0..10) để bắt nhịp dịu dàng, không giật cục
+        const count = Math.min(10, this.freqBuffer.length);
+        let weightedSum = 0;
+        let weightTotal = 0;
+        for (let i = 0; i < count; i++) {
+          const weight = 1.25 - i * 0.08;
+          weightedSum += this.freqBuffer[i] * weight;
+          weightTotal += weight;
+        }
+        const avg = weightTotal > 0 ? weightedSum / (weightTotal * 255) : 0;
+        if (avg > 0.015) {
+          return Math.min(1, Math.pow(avg * 2.15, 1.15));
+        }
+      }
+    }
+
+    // Cơ chế dự phòng mượt mà đồng bộ nhịp điệu giai điệu 750ms khi tắt tiếng hoặc chưa phát audio
+    const t = nowMs * 0.001;
+    const sinceNote = this.lastNoteTimeMs > 0 ? (nowMs - this.lastNoteTimeMs) / 750 : t * 1.333;
+    const notePhase = sinceNote % 1;
+    const softEnvelope = Math.sin(Math.PI * Math.min(1, notePhase));
+    const slowWave = 0.5 + 0.5 * Math.sin(t * 2.1);
+    return 0.14 + 0.24 * softEnvelope + 0.12 * slowWave;
+  }
+}
+
+export const gentleAmbientPlayer = new GentleAmbientPlayer();
