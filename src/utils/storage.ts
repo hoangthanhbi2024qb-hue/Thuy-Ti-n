@@ -81,10 +81,19 @@ export const DEFAULT_CONFIG: AppConfig = {
 
 const LEGACY_TITLE = '60 Giây Dành Riêng Cho Em';
 const LEGACY_FINALE_TITLE = 'Một phút vừa trôi qua, nhưng thương em thì còn mãi.';
-const LEGACY_PHOTO_CAPTIONS: Record<string, string> = {
-  'default-1': 'Những buổi chiều nắm tay nhau đi qua nắng vàng.',
-  'default-2': 'Buổi sáng bình yên bên tách cà phê và nụ cười của em.',
-  'default-3': 'Hoàng hôn đẹp nhất là khi được ngắm cùng một người.',
+const LEGACY_PHOTO_CAPTIONS: Record<string, string[]> = {
+  'default-1': [
+    'Những buổi chiều nắm tay nhau đi qua nắng vàng.',
+    'Những buổi chiều nắm tay vợ yêu đi qua nắng vàng.',
+  ],
+  'default-2': [
+    'Buổi sáng bình yên bên tách cà phê và nụ cười của em.',
+    'Buổi sáng bình yên bên tách cà phê và nụ cười của vợ yêu.',
+  ],
+  'default-3': [
+    'Hoàng hôn đẹp nhất là khi được ngắm cùng một người.',
+    'Hoàng hôn đẹp nhất là khi được ngắm cùng vợ yêu.',
+  ],
 };
 const LEGACY_FIRST_COMPLIMENT = 'Em luôn xinh xắn và rạng rỡ theo cách rất riêng của mình';
 const LEGACY_INTRO_FIRST_LINE = 'Có một điều nhỏ xíu...';
@@ -167,7 +176,7 @@ export function loadConfig(): AppConfig {
         : DEFAULT_PHOTOS;
 
     const photos: MemoryPhoto[] = rawPhotos.map((p) => {
-      const legacyCaption = LEGACY_PHOTO_CAPTIONS[p.id];
+      const legacyCaptions = LEGACY_PHOTO_CAPTIONS[p.id];
       const defaultMatch = DEFAULT_PHOTOS.find((d) => d.id === p.id);
       const isLegacyDevPath =
         typeof p.src === 'string' && p.src.startsWith('/src/assets/images/');
@@ -179,6 +188,10 @@ export function loadConfig(): AppConfig {
       return {
         ...p,
         src: resolvedSrc,
+        fileName:
+          defaultMatch && p.sourceType === 'default'
+            ? defaultMatch.fileName
+            : p.fileName,
         storageKind:
           p.storageKind ??
           (p.sourceType === 'default'
@@ -190,7 +203,7 @@ export function loadConfig(): AppConfig {
                 : 'indexeddb'),
         fitMode: 'contain',
         caption:
-          legacyCaption && p.caption === legacyCaption && defaultMatch
+          legacyCaptions && legacyCaptions.includes(p.caption) && defaultMatch
             ? defaultMatch.caption
             : p.caption,
       };

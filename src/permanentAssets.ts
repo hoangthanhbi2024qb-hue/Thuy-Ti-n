@@ -1,7 +1,4 @@
 import { MemoryPhoto } from './types';
-import defaultGoldenHourImg from './assets/images/memory_golden_hour_1796131430902.jpg';
-import defaultCoffeeMorningImg from './assets/images/memory_coffee_morning_1796131429757.jpg';
-import defaultEveningSkyImg from './assets/images/memory_evening_sky_1796131430764.jpg';
 
 /**
  * ============================================================================
@@ -28,23 +25,29 @@ export const DEFAULT_PERMANENT_MUSIC_URL: string = '/assets/aistudio/H_nh_ph_c__
 export const DEFAULT_PERMANENT_PHOTOS: MemoryPhoto[] = [
   {
     id: 'default-1',
-    src: defaultGoldenHourImg,
-    caption: 'Những buổi chiều nắm tay vợ yêu đi qua nắng vàng.',
+    src: '/assets/aistudio/281555_46067d52.jpg',
+    caption: 'Nét dịu dàng xinh xắn của vợ yêu luôn làm Bi say đắm.',
     sourceType: 'default',
+    storageKind: 'default',
+    fileName: '281555_46067d52.jpg',
     fitMode: 'contain',
   },
   {
     id: 'default-2',
-    src: defaultCoffeeMorningImg,
-    caption: 'Buổi sáng bình yên bên tách cà phê và nụ cười của vợ yêu.',
+    src: '/assets/aistudio/28155_a7694165.jpg',
+    caption: 'Khoảnh khắc đáng yêu hết nấc khiến Bi chỉ muốn ngắm mãi không thôi.',
     sourceType: 'default',
+    storageKind: 'default',
+    fileName: '28155_a7694165.jpg',
     fitMode: 'contain',
   },
   {
     id: 'default-3',
-    src: defaultEveningSkyImg,
-    caption: 'Hoàng hôn đẹp nhất là khi được ngắm cùng vợ yêu.',
+    src: '/assets/aistudio/2815_b1f69cc2.jpg',
+    caption: 'Từng biểu cảm ngọt ngào của vợ yêu là điều tuyệt vời nhất với Bi.',
     sourceType: 'default',
+    storageKind: 'default',
+    fileName: '2815_b1f69cc2.jpg',
     fitMode: 'contain',
   },
 ];
