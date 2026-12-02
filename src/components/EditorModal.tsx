@@ -1,61 +1,140 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Database,
   ImagePlus,
   Link2,
   Music,
+  Play,
   Plus,
   RotateCcw,
+  Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { AppConfig, MemoryPhoto } from '../types';
 import {
+  clearAllPhotoBlobsFromDb,
   clearAudioBlobFromDb,
   DEFAULT_COMPLIMENTS,
   DEFAULT_CONFIG,
+  DEFAULT_INTRO_LINES,
   DEFAULT_PHOTOS,
-  fileToDataUrl,
-  optimizeImageFileToDataUrl,
+  deletePhotoBlobFromDb,
+  extractFileNameFromUrl,
+  getDefaultAudioMetadata,
+  isValidMediaUrl,
+  optimizeImageFileToBlob,
   saveAudioBlobToDb,
+  savePhotoBlobToDb,
 } from '../utils/storage';
 
 interface EditorModalProps {
   config: AppConfig;
+  resolvedPhotoSrcs: Record<string, string>;
+  resolvedAudioUrl: string | null;
   onSaveConfig: (next: AppConfig) => void;
+  onPhotoBlobStored: (id: string, blob: Blob) => void;
   onAudioUpdated: (audioUrl: string | null) => void;
+  onReplayIntro: () => void;
   onClose: () => void;
 }
 
-type EditorTab = 'photos' | 'compliments' | 'messages' | 'music';
+type EditorTab = 'photos' | 'intro' | 'compliments' | 'messages' | 'music';
 
 export const EditorModal: React.FC<EditorModalProps> = ({
   config,
+  resolvedPhotoSrcs,
+  resolvedAudioUrl,
   onSaveConfig,
+  onPhotoBlobStored,
   onAudioUpdated,
+  onReplayIntro,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<EditorTab>('photos');
   const [urlInput, setUrlInput] = useState('');
   const [urlCaption, setUrlCaption] = useState('');
+  const [musicUrlInput, setMusicUrlInput] = useState(
+    config.audio.sourceType === 'url' && config.audio.url ? config.audio.url : ''
+  );
   const [newCompliment, setNewCompliment] = useState('');
+  const [newIntroLine, setNewIntroLine] = useState('');
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
 
+  // Quản lý nghe thử nhạc ngay trong bảng cài đặt
+  const [previewPlayingUrl, setPreviewPlayingUrl] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setMusicUrlInput(config.audio.sourceType === 'url' && config.audio.url ? config.audio.url : '');
+  }, [config.audio.sourceType, config.audio.url]);
+
+  const stopPreviewAudio = () => {
+    const el = previewAudioRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    }
+    setPreviewPlayingUrl(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      const el = previewAudioRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute('src');
+      }
+    };
+  }, []);
+
+  const togglePreviewAudio = (targetUrl: string | null) => {
+    if (!targetUrl) {
+      setErrorMsg('Chưa có link hoặc tệp nhạc để nghe thử.');
+      return;
+    }
+
+    const el = previewAudioRef.current;
+    if (!el) return;
+
+    if (previewPlayingUrl === targetUrl && !el.paused) {
+      stopPreviewAudio();
+      return;
+    }
+
+    setErrorMsg('');
+    el.src = targetUrl;
+    el.currentTime = 0;
+    void el
+      .play()
+      .then(() => {
+        setPreviewPlayingUrl(targetUrl);
+      })
+      .catch(() => {
+        setPreviewPlayingUrl(null);
+        setErrorMsg(
+          'Không thể phát thử đường dẫn nhạc này. Hãy kiểm tra lại link trực tiếp (.mp3, .wav, .m4a, .ogg).'
+        );
+      });
+  };
 
   const showSavedNotice = (msg: string) => {
     setErrorMsg('');
     setStatusMessage(msg);
     window.setTimeout(() => {
       setStatusMessage((prev) => (prev === msg ? '' : prev));
-    }, 3000);
+    }, 3400);
   };
 
-  // Xử lý tải ảnh trực tiếp từ thiết bị
+  // Xử lý tải ảnh trực tiếp từ thiết bị -> lưu nhị phân vĩnh viễn vào IndexedDB
   const handleUploadPhotos = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -67,12 +146,19 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         if (!file.type.startsWith('image/')) continue;
-        const dataUrl = await optimizeImageFileToDataUrl(file);
+
+        const id = `upload-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+        const blob = await optimizeImageFileToBlob(file);
+        await savePhotoBlobToDb(id, blob);
+        onPhotoBlobStored(id, blob);
+
         added.push({
-          id: `upload-${Date.now()}-${i}`,
-          src: dataUrl,
+          id,
+          src: '',
           caption: 'Khoảnh khắc đáng nhớ cùng vợ yêu',
           sourceType: 'upload',
+          storageKind: 'indexeddb',
+          fileName: file.name,
           fitMode: 'contain',
         });
       }
@@ -84,10 +170,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
           ...config,
           photos: [...added, ...config.photos],
         });
-        showSavedNotice(`Đã thêm ${added.length} ảnh kỷ niệm của vợ yêu vào bộ nhớ.`);
+        showSavedNotice(`Đã lưu vĩnh viễn ${added.length} ảnh vào IndexedDB trên trình duyệt.`);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Không thể xử lý ảnh tải lên.');
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể lưu ảnh vào IndexedDB.');
     } finally {
       setIsProcessing(false);
       e.target.value = '';
@@ -100,14 +186,8 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     const trimmed = urlInput.trim();
     if (!trimmed) return;
 
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        setErrorMsg('Đường dẫn ảnh cần bắt đầu bằng https:// hoặc http://');
-        return;
-      }
-    } catch {
-      setErrorMsg('Đường dẫn ảnh chưa đúng định dạng URL.');
+    if (!isValidMediaUrl(trimmed)) {
+      setErrorMsg('Đường dẫn ảnh cần bắt đầu bằng https://, http:// hoặc /media/...');
       return;
     }
 
@@ -116,6 +196,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       src: trimmed,
       caption: urlCaption.trim() || 'Khoảnh khắc ngọt ngào bên vợ yêu',
       sourceType: 'url',
+      storageKind: 'url',
       fitMode: 'contain',
     };
 
@@ -125,7 +206,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     });
     setUrlInput('');
     setUrlCaption('');
-    showSavedNotice('Đã thêm liên kết ảnh và lưu cấu hình.');
+    showSavedNotice('Đã thêm liên kết ảnh vĩnh viễn và lưu vào bộ nhớ.');
   };
 
   const handleUpdateCaption = (id: string, caption: string) => {
@@ -135,10 +216,14 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     });
   };
 
-  const handleRemovePhoto = (id: string) => {
+  const handleRemovePhoto = async (id: string) => {
     if (config.photos.length <= 1) {
       setErrorMsg('Cần giữ lại ít nhất 1 ảnh kỷ niệm trên khung hình.');
       return;
+    }
+    const target = config.photos.find((p) => p.id === id);
+    if (target?.storageKind === 'indexeddb') {
+      await deletePhotoBlobFromDb(id);
     }
     onSaveConfig({
       ...config,
@@ -147,7 +232,8 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     showSavedNotice('Đã xóa ảnh khỏi danh sách.');
   };
 
-  const handleRestoreDefaultPhotos = () => {
+  const handleRestoreDefaultPhotos = async () => {
+    await clearAllPhotoBlobsFromDb();
     onSaveConfig({
       ...config,
       photos: DEFAULT_PHOTOS,
@@ -208,62 +294,163 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     showSavedNotice('Đã khôi phục dòng kỷ niệm và thư nhắn mẫu dành cho vợ yêu.');
   };
 
-  // Quản lý file nhạc nền (MP3, WAV, M4A...)
+  // Quản lý các câu chữ Phần dạo đầu (Intro)
+  const handleAddIntroLine = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newIntroLine.trim();
+    if (!trimmed) return;
+    onSaveConfig({
+      ...config,
+      introLines: [...config.introLines, trimmed],
+    });
+    setNewIntroLine('');
+    showSavedNotice('Đã thêm câu chữ dạo đầu mới.');
+  };
+
+  const handleEditIntroLine = (idx: number, value: string) => {
+    const next = [...config.introLines];
+    next[idx] = value;
+    onSaveConfig({
+      ...config,
+      introLines: next,
+    });
+  };
+
+  const handleRemoveIntroLine = (idx: number) => {
+    if (config.introLines.length <= 1) {
+      setErrorMsg('Cần giữ lại ít nhất 1 dòng chữ trong phần dạo đầu.');
+      return;
+    }
+    onSaveConfig({
+      ...config,
+      introLines: config.introLines.filter((_, i) => i !== idx),
+    });
+    showSavedNotice('Đã xóa dòng dạo đầu.');
+  };
+
+  const handleRestoreDefaultIntroLines = () => {
+    onSaveConfig({
+      ...config,
+      introLines: DEFAULT_INTRO_LINES,
+    });
+    showSavedNotice('Đã khôi phục lời dạo đầu mặc định dành cho vợ yêu.');
+  };
+
+  // Quản lý file nhạc nền tải từ thiết bị -> lưu trực tiếp Blob vào IndexedDB
   const handleUploadAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    stopPreviewAudio();
     setIsProcessing(true);
     setErrorMsg('');
     try {
       await saveAudioBlobToDb(file);
-
-      let inlineDataUrl: string | undefined;
-      if (file.size < 1_500_000) {
-        inlineDataUrl = await fileToDataUrl(file);
-      }
-
       const objectUrl = URL.createObjectURL(file);
+
       onSaveConfig({
         ...config,
         audio: {
+          sourceType: 'upload',
           hasCustomAudio: true,
           fileName: file.name,
           mimeType: file.type || 'audio/mpeg',
-          inlineDataUrl,
         },
       });
       onAudioUpdated(objectUrl);
-      showSavedNotice(`Đã tải lên nhạc nền "${file.name}".`);
+      showSavedNotice(`Đã lưu vĩnh viễn nhạc "${file.name}" vào IndexedDB.`);
     } catch {
-      setErrorMsg('Không thể lưu tệp âm thanh này. Hãy thử tệp MP3 hoặc M4A khác.');
+      setErrorMsg('Không thể lưu tệp âm thanh vào IndexedDB. Hãy thử tệp MP3 hoặc M4A khác.');
     } finally {
       setIsProcessing(false);
       e.target.value = '';
     }
   };
 
-  const handleClearAudio = async () => {
+  // Quản lý link file nhạc vĩnh viễn (.mp3, .wav, .m4a, .ogg...)
+  const handleSaveMusicUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = musicUrlInput.trim();
+    if (!trimmed) {
+      setErrorMsg('Vui lòng nhập đường dẫn link file nhạc vĩnh viễn.');
+      return;
+    }
+    if (!isValidMediaUrl(trimmed)) {
+      setErrorMsg('Link nhạc cần bắt đầu bằng https://, http:// hoặc /media/...');
+      return;
+    }
+
+    stopPreviewAudio();
     await clearAudioBlobFromDb();
+
     onSaveConfig({
       ...config,
       audio: {
-        hasCustomAudio: false,
-        fileName: '',
-        mimeType: '',
+        sourceType: 'url',
+        hasCustomAudio: true,
+        fileName: extractFileNameFromUrl(trimmed),
+        mimeType: 'audio/mpeg',
+        url: trimmed,
       },
     });
-    onAudioUpdated(null);
-    showSavedNotice('Đã gỡ file nhạc tùy chỉnh, dùng giai điệu dịu êm mặc định.');
+    onAudioUpdated(trimmed);
+    showSavedNotice('Đã lưu link file nhạc vĩnh viễn vào bộ nhớ.');
+  };
+
+  const handleClearAudio = async () => {
+    stopPreviewAudio();
+    await clearAudioBlobFromDb();
+    const defaultAudio = getDefaultAudioMetadata();
+
+    onSaveConfig({
+      ...config,
+      audio: defaultAudio,
+    });
+    onAudioUpdated(defaultAudio.url || null);
+    setMusicUrlInput(defaultAudio.url || '');
+    showSavedNotice(
+      defaultAudio.url
+        ? 'Đã khôi phục link nhạc nền mặc định.'
+        : 'Đã xóa nhạc tùy chỉnh, dùng giai điệu piano dịu êm mặc định.'
+    );
+  };
+
+  const handleRestoreAllDefaults = async () => {
+    stopPreviewAudio();
+    await Promise.all([clearAllPhotoBlobsFromDb(), clearAudioBlobFromDb()]);
+    const defaultAudio = getDefaultAudioMetadata();
+    onSaveConfig({
+      ...DEFAULT_CONFIG,
+      audio: defaultAudio,
+    });
+    onAudioUpdated(defaultAudio.url || null);
+    setMusicUrlInput(defaultAudio.url || '');
+    showSavedNotice('Đã khôi phục toàn bộ ảnh, nhạc và lời nhắn về mặc định.');
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-6 bg-[#3B1724]/45"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) {
+          stopPreviewAudio();
+          onClose();
+        }
       }}
     >
+      {/* Thẻ audio ẩn phục vụ nghe thử ngay trong bảng cài đặt */}
+      <audio
+        ref={previewAudioRef}
+        preload="none"
+        onEnded={() => setPreviewPlayingUrl(null)}
+        onError={() => {
+          setPreviewPlayingUrl(null);
+          setErrorMsg(
+            'Không thể tải âm thanh từ đường dẫn này. Hãy chắc chắn đây là link trực tiếp tới file .mp3/.wav/.m4a/.ogg.'
+          );
+        }}
+      />
+
       <div className="w-full max-w-3xl max-h-[90dvh] bg-white border border-[#F3D2DE] rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden">
         {/* Header modal */}
         <div className="px-5 sm:px-7 py-4 sm:py-5 border-b border-[#F7E5EC] flex items-center justify-between gap-4 bg-[#FFF9FB]">
@@ -272,12 +459,15 @@ export const EditorModal: React.FC<EditorModalProps> = ({
               Tùy chỉnh kỷ niệm &amp; lời yêu thương cho vợ yêu
             </h2>
             <p className="text-xs text-[#7E4A5C] mt-0.5 truncate">
-              Mọi thay đổi được tự động lưu vào trình duyệt để giữ lại khi tải lại trang.
+              Ảnh, nhạc tải lên được lưu vĩnh viễn trong IndexedDB · Link và lời nhắn lưu trong localStorage.
             </p>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              stopPreviewAudio();
+              onClose();
+            }}
             aria-label="Đóng trình chỉnh sửa"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#7E4A5C] hover:text-[#3B1724] hover:bg-[#FFEBF2] transition-colors shrink-0"
           >
@@ -287,11 +477,11 @@ export const EditorModal: React.FC<EditorModalProps> = ({
 
         {/* Thanh chuyển tab chức năng */}
         <div className="px-4 sm:px-7 pt-3 pb-2 border-b border-[#F7E5EC] bg-[#FFF5F9]">
-          <div className="grid grid-cols-4 sm:inline-flex items-center gap-1 p-1 bg-[#F9E3EC] rounded-xl w-full sm:w-fit">
+          <div className="flex sm:inline-flex items-center gap-1 p-1 bg-[#F9E3EC] rounded-xl w-full sm:w-fit overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTab('photos')}
-              className={`px-2 sm:px-3.5 py-2 rounded-lg text-[11px] sm:text-sm font-medium whitespace-nowrap transition-all ${
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'photos'
                   ? 'bg-white text-[#3B1724] shadow-xs'
                   : 'text-[#7E4A5C] hover:text-[#3B1724]'
@@ -301,8 +491,19 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('intro')}
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
+                activeTab === 'intro'
+                  ? 'bg-white text-[#3B1724] shadow-xs'
+                  : 'text-[#7E4A5C] hover:text-[#3B1724]'
+              }`}
+            >
+              Dạo đầu ({config.introLines.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('compliments')}
-              className={`px-2 sm:px-3.5 py-2 rounded-lg text-[11px] sm:text-sm font-medium whitespace-nowrap transition-all ${
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'compliments'
                   ? 'bg-white text-[#3B1724] shadow-xs'
                   : 'text-[#7E4A5C] hover:text-[#3B1724]'
@@ -313,7 +514,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('messages')}
-              className={`px-2 sm:px-3.5 py-2 rounded-lg text-[11px] sm:text-sm font-medium whitespace-nowrap transition-all ${
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'messages'
                   ? 'bg-white text-[#3B1724] shadow-xs'
                   : 'text-[#7E4A5C] hover:text-[#3B1724]'
@@ -324,7 +525,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('music')}
-              className={`px-2 sm:px-3.5 py-2 rounded-lg text-[11px] sm:text-sm font-medium whitespace-nowrap transition-all ${
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'music'
                   ? 'bg-white text-[#3B1724] shadow-xs'
                   : 'text-[#7E4A5C] hover:text-[#3B1724]'
@@ -360,10 +561,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                   <div>
                     <div className="flex items-center gap-2 text-sm font-semibold text-[#3B1724]">
                       <ImagePlus className="w-4 h-4 text-[#D6336C]" />
-                      <span>Chọn ảnh từ thiết bị</span>
+                      <span>Chọn ảnh từ thiết bị (IndexedDB)</span>
                     </div>
                     <p className="mt-1 text-xs text-[#7E4A5C] leading-relaxed">
-                      Khung ảnh tự động ôm gọn theo đúng tỷ lệ dọc hoặc ngang của ảnh gốc, chuyển cảnh mượt mà kiểu thước phim.
+                      Ảnh tải lên được lưu trực tiếp dạng dữ liệu nhị phân vào IndexedDB, giữ nguyên sau khi tải lại trang (F5) và không làm đầy bộ nhớ.
                     </p>
                   </div>
                   <input
@@ -381,7 +582,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                     className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#D6336C] text-white text-xs sm:text-sm font-medium hover:bg-[#B82356] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
                   >
                     <Upload className="w-4 h-4" />
-                    <span>{isProcessing ? 'Đang xử lý ảnh...' : 'Tải ảnh lên'}</span>
+                    <span>{isProcessing ? 'Đang lưu vào IndexedDB...' : 'Tải ảnh lên'}</span>
                   </button>
                 </div>
 
@@ -394,7 +595,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                     <span>Dán link ảnh vĩnh viễn</span>
                   </div>
                   <input
-                    type="url"
+                    type="text"
                     value={urlInput}
                     onChange={(e) => setUrlInput(e.target.value)}
                     placeholder="https://example.com/anh-vo-yeu.jpg"
@@ -425,54 +626,145 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                   </h3>
                   <button
                     type="button"
-                    onClick={handleRestoreDefaultPhotos}
+                    onClick={() => void handleRestoreDefaultPhotos()}
                     className="text-xs text-[#7E4A5C] hover:text-[#D6336C] flex items-center gap-1.5 py-1"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Khôi phục ảnh mẫu</span>
+                    <span>Khôi phục ảnh mặc định</span>
                   </button>
                 </div>
 
                 <div className="space-y-2.5">
-                  {config.photos.map((photo, index) => (
-                    <div
-                      key={photo.id}
-                      className="p-3 rounded-2xl border border-[#F3D5DF] bg-white flex items-center gap-3"
-                    >
-                      <div className="w-18 h-16 rounded-xl overflow-hidden bg-[#FFF2F6] border border-[#F3D5DF] flex items-center justify-center shrink-0">
-                        <img
-                          src={photo.src}
-                          alt={photo.caption || `Ảnh kỷ niệm ${index + 1}`}
-                          referrerPolicy="no-referrer"
-                          className="max-w-full max-h-full object-contain"
-                        />
-                      </div>
-
-                      <div className="flex-1 min-w-0 space-y-1">
-                        <input
-                          type="text"
-                          value={photo.caption}
-                          onChange={(e) => handleUpdateCaption(photo.id, e.target.value)}
-                          placeholder="Nhập chú thích kỷ niệm cho vợ yêu..."
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#FFF8FA] border border-transparent focus:border-[#F0CCD9] focus:bg-white text-xs sm:text-sm text-[#3B1724] focus:outline-none"
-                        />
-                        <div className="text-[11px] text-[#8E596B] px-2.5 flex items-center gap-2">
-                          <span>Ảnh {index + 1}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {photo.sourceType === 'upload'
-                              ? 'Tải từ thiết bị'
-                              : photo.sourceType === 'url'
-                                ? 'Link ảnh ngoài'
-                                : 'Ảnh mẫu'}
-                          </span>
+                  {config.photos.map((photo, index) => {
+                    const previewSrc = resolvedPhotoSrcs[photo.id] ?? photo.src;
+                    return (
+                      <div
+                        key={photo.id}
+                        className="p-3 rounded-2xl border border-[#F3D5DF] bg-white flex items-center gap-3"
+                      >
+                        <div className="w-18 h-16 rounded-xl overflow-hidden bg-[#FFF2F6] border border-[#F3D5DF] flex items-center justify-center shrink-0">
+                          {previewSrc ? (
+                            <img
+                              src={previewSrc}
+                              alt={photo.caption || `Ảnh kỷ niệm ${index + 1}`}
+                              referrerPolicy="no-referrer"
+                              className="max-w-full max-h-full object-contain"
+                            />
+                          ) : (
+                            <Database className="w-4 h-4 text-[#D6336C]/60" />
+                          )}
                         </div>
-                      </div>
 
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <input
+                            type="text"
+                            value={photo.caption}
+                            onChange={(e) => handleUpdateCaption(photo.id, e.target.value)}
+                            placeholder="Nhập chú thích kỷ niệm cho vợ yêu..."
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#FFF8FA] border border-transparent focus:border-[#F0CCD9] focus:bg-white text-xs sm:text-sm text-[#3B1724] focus:outline-none"
+                          />
+                          <div className="text-[11px] text-[#8E596B] px-2.5 flex items-center gap-2">
+                            <span>Ảnh {index + 1}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {photo.storageKind === 'indexeddb'
+                                ? 'Lưu vĩnh viễn IndexedDB'
+                                : photo.sourceType === 'url'
+                                  ? 'Link ảnh vĩnh viễn'
+                                  : 'Ảnh mặc định'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleRemovePhoto(photo.id)}
+                          aria-label={`Xóa ảnh ${index + 1}`}
+                          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#8E596B] hover:text-[#B41E3A] hover:bg-[#FFF0F2] transition-colors shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeTab === 'intro' && (
+            <div className="space-y-5">
+              <div className="p-5 rounded-2xl border border-[#F3D5DF] bg-[#FFF8FA] flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+                <div className="min-w-0">
+                  <h3 className="text-sm sm:text-base font-semibold text-[#3B1724]">
+                    Phân cảnh Dạo đầu Điện ảnh (3 nhịp cảm xúc · 8–10 giây)
+                  </h3>
+                  <p className="mt-1 text-xs sm:text-sm text-[#7E4A5C] leading-relaxed">
+                    3 câu thoại mở đầu xuất hiện nối tiếp với hiệu ứng quét ánh sáng ngay sau mật khẩu 2815, kèm dải lụa trái tim kim tuyến ở nhịp cuối trước khi chuyển cảnh vào 60 giây chính.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopPreviewAudio();
+                    onReplayIntro();
+                  }}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#D6336C] hover:bg-[#B82356] text-white text-xs sm:text-sm font-medium transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  <span>Xem lại phần dạo đầu</span>
+                </button>
+              </div>
+
+              <form onSubmit={handleAddIntroLine} className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={newIntroLine}
+                  onChange={(e) => setNewIntroLine(e.target.value)}
+                  placeholder="Viết thêm một dòng chữ dạo đầu dịu dàng cho vợ yêu..."
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-[#FFF8FA] border border-[#F0CCD9] text-sm text-[#3B1724] placeholder:text-[#A87A8B] focus:outline-none focus:border-[#D6336C] focus:bg-white"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#3B1724] text-white text-sm font-medium hover:bg-[#542435] transition-colors flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Thêm dòng</span>
+                </button>
+              </form>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <h4 className="text-sm font-semibold text-[#3B1724]">
+                    Thứ tự các dòng chữ mở đầu ({config.introLines.length})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={handleRestoreDefaultIntroLines}
+                    className="text-xs text-[#7E4A5C] hover:text-[#D6336C] flex items-center gap-1.5 py-1"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Khôi phục dạo đầu mẫu</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {config.introLines.map((line, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <span className="w-6 text-right font-mono text-xs text-[#8E596B] tabular-nums shrink-0">
+                        {idx + 1}.
+                      </span>
+                      <input
+                        type="text"
+                        value={line}
+                        onChange={(e) => handleEditIntroLine(idx, e.target.value)}
+                        placeholder={`Dòng dạo đầu số ${idx + 1}...`}
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#FFF8FA] border border-[#F3D5DF] focus:border-[#D6336C] focus:bg-white text-xs sm:text-sm text-[#3B1724] focus:outline-none"
+                      />
                       <button
                         type="button"
-                        onClick={() => handleRemovePhoto(photo.id)}
-                        aria-label={`Xóa ảnh ${index + 1}`}
+                        onClick={() => handleRemoveIntroLine(idx)}
+                        aria-label={`Xóa dòng dạo đầu số ${idx + 1}`}
                         className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#8E596B] hover:text-[#B41E3A] hover:bg-[#FFF0F2] transition-colors shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -481,7 +773,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                   ))}
                 </div>
               </div>
-            </>
+            </div>
           )}
 
           {activeTab === 'compliments' && (
@@ -578,19 +870,19 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                 />
               </div>
 
-              {/* Thông điệp hiển thị trong 10 giây cuối trên sân khấu */}
+              {/* Thông điệp hiển thị trong 15 giây cuối (Hồi 3 cao trào) */}
               <div className="p-5 rounded-2xl border border-[#F3D5DF] bg-[#FFF8FA] space-y-2.5">
                 <label className="block text-sm font-semibold text-[#3B1724]">
-                  Thông điệp cao trào ở 10 giây cuối
+                  Thông điệp cao trào ở 15 giây cuối (Hồi 3)
                 </label>
                 <p className="text-xs text-[#7E4A5C] leading-relaxed">
-                  Xuất hiện dịu dàng bên dưới khung ảnh đang tỏa sáng ấm áp khi đồng hồ bước vào 10 giây cuối cùng (00:10 → 00:00).
+                  Xuất hiện dịu dàng bên dưới khung ảnh đang tỏa hào quang vàng hồng ấm áp khi bước vào Hồi 3 cao trào lãng mạn (00:45 → 01:00).
                 </p>
                 <textarea
                   rows={3}
                   value={config.climaxMessage}
                   onChange={(e) => onSaveConfig({ ...config, climaxMessage: e.target.value })}
-                  placeholder="Nhập lời nhắn chân thành ở 10 giây cuối dành cho vợ yêu..."
+                  placeholder="Nhập lời nhắn chân thành ở 15 giây cuối dành cho vợ yêu..."
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#F0CCD9] text-sm text-[#3B1724] focus:outline-none focus:border-[#D6336C] resize-none"
                 />
               </div>
@@ -627,6 +919,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
 
           {activeTab === 'music' && (
             <div className="space-y-5">
+              {/* Trạng thái nhạc nền hiện tại */}
               <div className="p-5 rounded-2xl border border-[#F3D5DF] bg-[#FFF8FA] space-y-4">
                 <div className="flex items-start gap-3.5">
                   <div className="w-11 h-11 rounded-2xl bg-[#FFEAF2] border border-[#F8C4D6] flex items-center justify-center text-[#D6336C] shrink-0">
@@ -637,30 +930,62 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       Nhạc nền cho phiên trình diễn 60 giây
                     </h3>
                     <p className="mt-1 text-xs sm:text-sm text-[#7E4A5C] leading-relaxed">
-                      Tải lên bài hát yêu thích dành cho vợ yêu (MP3, WAV, M4A, OGG...). Nhạc sẽ tự động phát ngay sau khi mở khóa mật khẩu và lặp lại dịu êm trong suốt 1 phút.
+                      Có thể chọn file nhạc từ thiết bị (lưu nhị phân vĩnh viễn trong IndexedDB) hoặc dán link file nhạc vĩnh viễn (.mp3, .wav, .m4a, .ogg...).
                     </p>
                   </div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-white border border-[#F3D5DF] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-xs text-[#7E4A5C]">Nhạc nền hiện tại</div>
+                    <div className="text-xs text-[#7E4A5C] flex items-center gap-1.5">
+                      <span>Nhạc nền hiện tại</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#B82356] font-medium">
+                        {config.audio.sourceType === 'upload'
+                          ? 'Lưu IndexedDB'
+                          : config.audio.sourceType === 'url'
+                            ? 'Link vĩnh viễn'
+                            : 'Mặc định'}
+                      </span>
+                    </div>
                     <div className="text-sm font-medium text-[#3B1724] truncate mt-0.5">
                       {config.audio.hasCustomAudio
                         ? config.audio.fileName
                         : 'Giai điệu piano dịu êm mặc định'}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {resolvedAudioUrl && (
+                      <button
+                        type="button"
+                        onClick={() => togglePreviewAudio(resolvedAudioUrl)}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs font-medium text-[#3B1724] hover:border-[#D6336C] transition-colors flex items-center gap-1.5"
+                      >
+                        {previewPlayingUrl === resolvedAudioUrl ? (
+                          <>
+                            <Square className="w-3.5 h-3.5 text-[#D6336C] fill-[#D6336C]" />
+                            <span>Dừng nghe thử</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 text-[#D6336C] fill-[#D6336C]" />
+                            <span>Nghe thử</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     {config.audio.hasCustomAudio && (
                       <button
                         type="button"
-                        onClick={handleClearAudio}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] text-xs font-medium text-[#7E4A5C] hover:text-[#B41E3A] hover:border-[#F8C8D0] transition-colors"
+                        onClick={() => void handleClearAudio()}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] text-xs font-medium text-[#7E4A5C] hover:text-[#B41E3A] hover:border-[#F8C8D0] transition-colors flex items-center gap-1.5"
                       >
-                        Gỡ file nhạc
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Xóa nhạc</span>
                       </button>
                     )}
+
                     <input
                       ref={audioInputRef}
                       type="file"
@@ -675,20 +1000,96 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D6336C] text-white text-xs sm:text-sm font-medium hover:bg-[#B82356] disabled:opacity-50 transition-colors flex items-center gap-2"
                     >
                       <Upload className="w-4 h-4" />
-                      <span>{config.audio.hasCustomAudio ? 'Đổi bài khác' : 'Chọn file nhạc'}</span>
+                      <span>
+                        {isProcessing
+                          ? 'Đang lưu...'
+                          : config.audio.sourceType === 'upload'
+                            ? 'Đổi file nhạc'
+                            : 'Chọn file từ máy'}
+                      </span>
                     </button>
                   </div>
                 </div>
               </div>
+
+              {/* Dán Link file nhạc vĩnh viễn */}
+              <form
+                onSubmit={(e) => void handleSaveMusicUrl(e)}
+                className="p-5 rounded-2xl border border-[#F3D5DF] bg-white space-y-3"
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#3B1724]">
+                  <Link2 className="w-4 h-4 text-[#D6336C]" />
+                  <span>Gắn Link file nhạc vĩnh viễn (.mp3, .wav, .m4a, .ogg...)</span>
+                </div>
+                <p className="text-xs text-[#7E4A5C] leading-relaxed">
+                  Dán đường dẫn trực tiếp tới tệp nhạc (hoặc đường dẫn /media/nhac.mp3) để phát bền vững qua các lần tải lại trang.
+                </p>
+
+                <input
+                  type="text"
+                  value={musicUrlInput}
+                  onChange={(e) => setMusicUrlInput(e.target.value)}
+                  placeholder="https://example.com/bai-hat-yeu-thuong.mp3"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFF8FA] border border-[#F0CCD9] text-xs sm:text-sm text-[#3B1724] placeholder:text-[#A87A8B] focus:outline-none focus:border-[#D6336C] focus:bg-white"
+                />
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={!musicUrlInput.trim()}
+                    onClick={() => {
+                      const trimmed = musicUrlInput.trim();
+                      if (!isValidMediaUrl(trimmed)) {
+                        setErrorMsg(
+                          'Link nhạc cần bắt đầu bằng https://, http:// hoặc /media/...'
+                        );
+                        return;
+                      }
+                      togglePreviewAudio(trimmed);
+                    }}
+                    className="min-h-[40px] px-4 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs sm:text-sm font-medium text-[#3B1724] hover:border-[#D6336C] disabled:opacity-50 transition-colors flex items-center gap-1.5"
+                  >
+                    {previewPlayingUrl === musicUrlInput.trim() && musicUrlInput.trim() !== '' ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 text-[#D6336C] fill-[#D6336C]" />
+                        <span>Dừng kiểm tra</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 text-[#D6336C] fill-[#D6336C]" />
+                        <span>Kiểm tra &amp; nghe thử</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[40px] px-5 py-2 rounded-xl bg-[#3B1724] text-white text-xs sm:text-sm font-medium hover:bg-[#542435] transition-colors"
+                  >
+                    Lưu link nhạc
+                  </button>
+                </div>
+              </form>
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="px-5 sm:px-7 py-3.5 border-t border-[#F7E5EC] bg-[#FFF9FB] flex items-center justify-end">
+        <div className="px-5 sm:px-7 py-3.5 border-t border-[#F7E5EC] bg-[#FFF9FB] flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => void handleRestoreAllDefaults()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-white text-xs font-medium text-[#7E4A5C] hover:text-[#B41E3A] hover:border-[#F8C8D0] transition-colors flex items-center gap-1.5"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Khôi phục mặc định</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              stopPreviewAudio();
+              onClose();
+            }}
             className="min-h-[44px] px-6 py-2 rounded-xl bg-[#3B1724] text-white text-sm font-medium hover:bg-[#542435] transition-colors"
           >
             Xong &amp; quay lại trình diễn

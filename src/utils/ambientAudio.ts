@@ -14,6 +14,7 @@ class GentleAmbientPlayer {
   private step = 0;
   private isPlaying = false;
   private lastNoteTimeMs = 0;
+  private audioFadeRafId: number | null = null;
 
   // Chuỗi hợp âm lãng mạn Fmaj7 -> G6 -> Em7 -> Am9 (tần số Hz)
   private readonly chords: number[][] = [
@@ -51,11 +52,30 @@ class GentleAmbientPlayer {
   }
 
   /**
-   * Kết nối thẻ <audio> tùy chỉnh vào Web Audio AnalyserNode để đọc nhịp điệu thực tế.
-   * Chỉ gọi an toàn 1 lần cho mỗi phần tử <audio>.
+   * Kiểm tra nguồn âm thanh có cùng origin / blob / data hay không để tránh bị trình duyệt tắt tiếng
+   * khi kết nối MediaElementSource tới link MP3 ngoài không bật CORS.
+   */
+  public canAnalyzeSrc(src: string): boolean {
+    if (!src) return false;
+    if (src.startsWith('blob:') || src.startsWith('data:') || src.startsWith('/')) {
+      return true;
+    }
+    try {
+      const parsed = new URL(src, window.location.origin);
+      return parsed.origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Kết nối thẻ <audio> cùng nguồn/IndexedDB vào Web Audio AnalyserNode để đọc nhịp điệu thực tế.
    */
   public attachAudioElement(audioEl: HTMLAudioElement | null): void {
     if (!audioEl || this.connectedAudioElements.has(audioEl)) return;
+    const src = audioEl.currentSrc || audioEl.src;
+    if (!this.canAnalyzeSrc(src)) return;
+
     const ctx = this.ensureContext();
     if (!ctx) return;
 
@@ -112,10 +132,19 @@ class GentleAmbientPlayer {
     subOsc.stop(now + duration + 0.05);
   }
 
-  public start(): void {
+  public start(fadeInSeconds = 2.2): void {
     if (this.isPlaying) return;
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx || !this.masterGain) return;
+
+    const now = ctx.currentTime;
+    this.masterGain.gain.cancelScheduledValues(now);
+    if (fadeInSeconds > 0) {
+      this.masterGain.gain.setValueAtTime(0.0005, now);
+      this.masterGain.gain.linearRampToValueAtTime(0.16, now + fadeInSeconds);
+    } else {
+      this.masterGain.gain.setValueAtTime(0.16, now);
+    }
 
     this.isPlaying = true;
     const tick = () => {
@@ -136,6 +165,49 @@ class GentleAmbientPlayer {
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
+    }
+  }
+
+  /**
+   * Hiệu ứng tăng dần âm lượng (audio fade-in) mượt mà cho thẻ <audio> khi bắt đầu phần dạo đầu.
+   */
+  public fadeInAudioElement(audioEl: HTMLAudioElement | null, durationMs = 2400): void {
+    if (!audioEl || typeof window === 'undefined') return;
+    if (this.audioFadeRafId !== null) {
+      window.cancelAnimationFrame(this.audioFadeRafId);
+      this.audioFadeRafId = null;
+    }
+
+    try {
+      audioEl.volume = 0.02;
+    } catch {
+      return;
+    }
+
+    const startTime = performance.now();
+    const stepVolume = (now: number) => {
+      const t = Math.min(1, (now - startTime) / Math.max(1, durationMs));
+      const eased = 1 - Math.pow(1 - t, 2.2);
+      try {
+        audioEl.volume = Math.min(1, Math.max(0.02, eased));
+      } catch {
+        this.audioFadeRafId = null;
+        return;
+      }
+      if (t < 1 && !audioEl.paused) {
+        this.audioFadeRafId = window.requestAnimationFrame(stepVolume);
+      } else {
+        this.audioFadeRafId = null;
+      }
+    };
+
+    this.audioFadeRafId = window.requestAnimationFrame(stepVolume);
+  }
+
+  public cancelAudioElementFade(): void {
+    if (this.audioFadeRafId !== null) {
+      window.cancelAnimationFrame(this.audioFadeRafId);
+      this.audioFadeRafId = null;
     }
   }
 

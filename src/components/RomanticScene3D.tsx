@@ -2,10 +2,25 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
+export interface IntroPhaseState {
+  active: boolean;
+  progress: number;
+  converging: boolean;
+}
+
+export interface SceneTimelineState {
+  elapsedMs: number;
+  stage: string;
+  runKey: number;
+}
+
 interface RomanticScene3DProps {
+  sceneAct?: 1 | 2 | 3;
   isClimax?: boolean;
   isPaused?: boolean;
   beatLevelRef?: React.MutableRefObject<number>;
+  introPhaseRef?: React.MutableRefObject<IntroPhaseState>;
+  timelineRef?: React.MutableRefObject<SceneTimelineState>;
 }
 
 interface FloatingHeartData {
@@ -195,6 +210,7 @@ const _ndc = new THREE.Vector3();
 const _dir = new THREE.Vector3();
 const _normalWarm = new THREE.Color(0xffd0c4);
 const _climaxWarm = new THREE.Color(0xffc399);
+const _peachSerene = new THREE.Color(0xffccb4);
 
 // Balanced particle counts for crisp 60fps on mobile & desktop
 const AMBIENT_HEART_COUNT = 46;
@@ -391,20 +407,28 @@ function createShootingStarTexture(): THREE.CanvasTexture {
  * - Cao trào 10 giây cuối: mưa tim 3D ấm áp + ánh sáng dịu dàng rực rỡ
  */
 export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
+  sceneAct = 1,
   isClimax = false,
   isPaused = false,
   beatLevelRef,
+  introPhaseRef,
+  timelineRef,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const stateRef = useRef({ isClimax, isPaused });
+  const stateRef = useRef({ sceneAct, isClimax, isPaused });
   const beatRefProp = useRef(beatLevelRef);
   beatRefProp.current = beatLevelRef;
+  const introPhaseRefProp = useRef(introPhaseRef);
+  introPhaseRefProp.current = introPhaseRef;
+  const timelineRefProp = useRef(timelineRef);
+  timelineRefProp.current = timelineRef;
   const [webglFailed, setWebglFailed] = useState(false);
 
   useEffect(() => {
+    stateRef.current.sceneAct = sceneAct;
     stateRef.current.isClimax = isClimax;
     stateRef.current.isPaused = isPaused;
-  }, [isClimax, isPaused]);
+  }, [sceneAct, isClimax, isPaused]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -1321,7 +1345,11 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
 
     const clock = new THREE.Clock();
     let elapsedTotal = 0;
+    let sweetnessBlend = 0;
     let climaxBlend = 0;
+    let sereneBlend = 0;
+    let convergeBlend = 0;
+    let lastRunKey = timelineRefProp.current?.current?.runKey ?? 0;
     let frameId = 0;
     let disposed = false;
 
@@ -1353,41 +1381,132 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
     const tick = () => {
       if (disposed) return;
       const rawDelta = Math.min(0.05, clock.getDelta());
-      const { isClimax: climaxActive, isPaused: pausedActive } = stateRef.current;
+      const {
+        sceneAct: activeAct,
+        isClimax: climaxActive,
+        isPaused: pausedActive,
+      } = stateRef.current;
 
-      const worldFactor = prefersReducedMotion ? 0.15 : pausedActive ? 0.25 : 1.0;
+      const timelineState = timelineRefProp.current?.current;
+      if (timelineState && timelineState.runKey !== lastRunKey) {
+        lastRunKey = timelineState.runKey;
+        sweetnessBlend = 0;
+        climaxBlend = 0;
+        sereneBlend = 0;
+        convergeBlend = 0;
+        climaxRainInstanced.visible = false;
+      }
+
+      const isPlayingTimeline = timelineState?.stage === 'playing';
+      const isFinishedTimeline = timelineState?.stage === 'finished';
+      const sereneTarget = isPlayingTimeline
+        ? THREE.MathUtils.clamp((timelineState.elapsedMs - 55_000) / 5_000, 0, 1)
+        : isFinishedTimeline
+          ? 0.65
+          : 0;
+
+      // Dừng chuẩn xác mọi hiệu ứng không gian khi tạm dừng; chậm rãi thư thái dần ở 5 giây cuối (00:55 -> 01:00)
+      if (!pausedActive) {
+        sweetnessBlend = THREE.MathUtils.damp(
+          sweetnessBlend,
+          activeAct >= 2 || isFinishedTimeline ? 1 : 0,
+          1.8,
+          rawDelta
+        );
+        climaxBlend = THREE.MathUtils.damp(climaxBlend, climaxActive ? 1 : 0, 2.2, rawDelta);
+        sereneBlend = THREE.MathUtils.damp(sereneBlend, sereneTarget, 1.9, rawDelta);
+      }
+
+      const introState = introPhaseRefProp.current?.current;
+      convergeBlend = THREE.MathUtils.damp(
+        convergeBlend,
+        introState?.converging ? 1 : 0,
+        3.8,
+        rawDelta
+      );
+
+      const sereneSlowFactor = 1 - sereneBlend * 0.62;
+      const worldFactor = prefersReducedMotion
+        ? 0.15
+        : pausedActive
+          ? 0
+          : sereneSlowFactor;
       const worldDelta = rawDelta * worldFactor;
       elapsedTotal += worldDelta;
 
-      // Damping mượt mà cho góc nhìn camera
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamX, 3.2, rawDelta);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamY, 3.2, rawDelta);
+      // Damping mượt mà cho góc nhìn camera + chuyển động tiến chậm điện ảnh trong phần dạo đầu
+      const targetCamZ = introState?.active
+        ? 12.6 - THREE.MathUtils.clamp(introState.progress, 0, 1) * 2.1
+        : 10.5;
+      if (!pausedActive) {
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamX, 3.2, rawDelta);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamY, 3.2, rawDelta);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamZ, 2.2, rawDelta);
+      }
       camera.lookAt(0, 0, -2.5);
 
-      // Chuyển tiếp mượt mà trạng thái 10 giây cao trào cuối + phản ứng nhịp nhạc
-      const currentBeat = beatRefProp.current ? beatRefProp.current.current : 0;
-      climaxBlend = THREE.MathUtils.damp(climaxBlend, climaxActive ? 1 : 0, 2.2, rawDelta);
-      warmCenterLight.intensity = 1.6 + climaxBlend * 1.65 + currentBeat * 0.75;
-      warmCenterLight.color.copy(_normalWarm).lerp(_climaxWarm, climaxBlend);
+      const currentBeat = pausedActive
+        ? 0
+        : beatRefProp.current
+          ? beatRefProp.current.current
+          : 0;
 
-      // 0. Cập nhật dải ngân hà hồng - vàng, các ngôi sao lấp lánh & vầng sáng trung tâm
+      warmCenterLight.intensity =
+        1.6 +
+        sweetnessBlend * 0.42 +
+        climaxBlend * 1.45 +
+        sereneBlend * 0.72 +
+        currentBeat * 0.75 +
+        convergeBlend * 2.3;
+      warmCenterLight.color
+        .copy(_normalWarm)
+        .lerp(_climaxWarm, Math.max(sweetnessBlend * 0.28, climaxBlend, convergeBlend * 0.6))
+        .lerp(_peachSerene, sereneBlend * 0.68);
+
+      // 0. Cập nhật dải ngân hà hồng - vàng, các ngôi sao lấp lánh & vầng sáng hồng đào ấm áp ở 5 giây cuối
       milkyWayMat.uniforms.uTime.value = elapsedTotal;
-      milkyWayMat.uniforms.uClimax.value = climaxBlend;
+      milkyWayMat.uniforms.uClimax.value = Math.max(
+        sweetnessBlend * 0.25,
+        climaxBlend,
+        sereneBlend * 1.15,
+        convergeBlend * 0.85
+      );
 
       const twColAttr = twinkleGeo.attributes.color as THREE.BufferAttribute;
       for (let i = 0; i < TWINKLE_STAR_COUNT; i++) {
         const ts = twinkleStars[i];
         const glow = 0.22 + 0.78 * (0.5 + 0.5 * Math.sin(elapsedTotal * ts.speed + ts.phase));
-        const starBoost = glow * (1.0 + climaxBlend * 0.45 + currentBeat * 0.18);
+        const starBoost =
+          glow *
+          (1.0 +
+            sweetnessBlend * 0.22 +
+            climaxBlend * 0.45 +
+            sereneBlend * 0.25 +
+            currentBeat * 0.18 +
+            convergeBlend * 0.5);
         twColAttr.setXYZ(i, ts.r * starBoost, ts.g * starBoost, ts.b * starBoost);
       }
       twColAttr.needsUpdate = true;
 
       const auraPulse =
-        7.4 + Math.sin(elapsedTotal * 1.15) * 0.42 + climaxBlend * 1.55 + currentBeat * 0.95;
+        7.4 +
+        Math.sin(elapsedTotal * 1.15) * 0.42 +
+        sweetnessBlend * 0.55 +
+        climaxBlend * 1.55 +
+        sereneBlend * 2.25 +
+        currentBeat * 0.95 +
+        convergeBlend * 3.8;
       centerAuraSprite.scale.set(auraPulse, auraPulse, 1);
-      centerAuraMat.opacity =
-        0.28 + Math.sin(elapsedTotal * 1.15) * 0.04 + climaxBlend * 0.24 + currentBeat * 0.2;
+      centerAuraMat.opacity = Math.min(
+        0.94,
+        0.28 +
+          Math.sin(elapsedTotal * 1.15) * 0.04 +
+          sweetnessBlend * 0.08 +
+          climaxBlend * 0.24 +
+          sereneBlend * 0.18 +
+          currentBeat * 0.2 +
+          convergeBlend * 0.36
+      );
 
       // 0d. Bong bóng pha lê ánh cầu vồng hồng phấn trôi chậm ở lớp nền xa
       for (let i = 0; i < CRYSTAL_BUBBLE_COUNT; i++) {
@@ -1404,7 +1523,7 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
       }
       bubbleInstanced.instanceMatrix.needsUpdate = true;
 
-      // 1. Trái tim 3D bay lơ lửng
+      // 1. Trái tim 3D bay lơ lửng (tăng nhẹ độ nổi khối ở Hồi 2 & Hồi 3)
       for (let i = 0; i < AMBIENT_HEART_COUNT; i++) {
         const h = floatingHearts[i];
         h.y += h.speedY * worldDelta;
@@ -1415,13 +1534,13 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
         const swayX = Math.sin(elapsedTotal * h.swayFreq + h.phase) * h.swayAmp;
         _dummy.position.set(h.x + swayX, h.y, h.z);
         _dummy.rotation.set(h.rotX, h.rotY, h.rotZ);
-        _dummy.scale.setScalar(h.scale);
+        _dummy.scale.setScalar(h.scale * (1 + sweetnessBlend * 0.13));
         _dummy.updateMatrix();
         heartInstanced.setMatrixAt(i, _dummy.matrix);
       }
       heartInstanced.instanceMatrix.needsUpdate = true;
 
-      // 2. Cánh hoa 3D rơi nhẹ
+      // 2. Cánh hoa 3D rơi nhẹ (hội tụ nhẹ vào trung tâm ở giây cuối của phần dạo đầu)
       for (let i = 0; i < PETAL_COUNT; i++) {
         const p = petals[i];
         p.y -= p.speedY * worldDelta;
@@ -1431,15 +1550,16 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
         p.rotZ += p.rotSpeedZ * worldDelta;
 
         const swayX = Math.sin(elapsedTotal * p.swayFreq + p.phase) * p.swayAmp;
-        _dummy.position.set(p.x + swayX, p.y, p.z);
+        const pullP = 1 - convergeBlend * 0.45;
+        _dummy.position.set((p.x + swayX) * pullP, p.y * pullP, p.z);
         _dummy.rotation.set(p.rotX, p.rotY, p.rotZ);
-        _dummy.scale.setScalar(p.scale);
+        _dummy.scale.setScalar(p.scale * (1 + convergeBlend * 0.15));
         _dummy.updateMatrix();
         petalInstanced.setMatrixAt(i, _dummy.matrix);
       }
       petalInstanced.instanceMatrix.needsUpdate = true;
 
-      // 3. Bụi tiên (Stardust) bay theo quỹ đạo xoắn nhẹ phía sau khung ảnh
+      // 3. Bụi tiên (Stardust) bay theo quỹ đạo xoắn nhẹ phía sau khung ảnh (tăng sáng Hồi 2, hội tụ khi chuyển cảnh)
       const sdPosAttr = stardustGeo.attributes.position as THREE.BufferAttribute;
       const sdColAttr = stardustGeo.attributes.color as THREE.BufferAttribute;
       for (let i = 0; i < STARDUST_COUNT; i++) {
@@ -1448,12 +1568,14 @@ export const RomanticScene3D: React.FC<RomanticScene3DProps> = ({
         s.y += s.speedY * worldDelta;
         if (s.y > 7.5) s.y = -7.5;
 
-        const sx = s.cx + Math.cos(s.angle) * s.radius;
-        const sz = s.cz + Math.sin(s.angle) * s.radius * 0.65;
-        sdPosAttr.setXYZ(i, sx, s.y, sz);
+        const pullS = 1 - convergeBlend * 0.56;
+        const sx = (s.cx + Math.cos(s.angle) * s.radius) * pullS;
+        const sy = s.y * pullS;
+        const sz = s.cz + Math.sin(s.angle) * s.radius * 0.65 * pullS;
+        sdPosAttr.setXYZ(i, sx, sy, sz);
 
         const twinkle = 0.42 + 0.58 * (0.5 + 0.5 * Math.sin(elapsedTotal * 2.4 + s.phase));
-        const boost = 1 + climaxBlend * 0.25;
+        const boost = 1 + sweetnessBlend * 0.28 + climaxBlend * 0.25 + convergeBlend * 0.65;
         sdColAttr.setXYZ(i, s.r * twinkle * boost, s.g * twinkle * boost, s.b * twinkle * boost);
       }
       sdPosAttr.needsUpdate = true;

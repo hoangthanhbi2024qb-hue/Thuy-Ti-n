@@ -5,18 +5,24 @@ import {
   Lock,
   Pause,
   Play,
-  RotateCcw,
   SlidersHorizontal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { EditorModal } from './components/EditorModal';
+import { FinaleCard } from './components/FinaleCard';
+import { IntroStage } from './components/IntroStage';
 import { MarqueeLane } from './components/MarqueeLane';
 import { PasscodeGate } from './components/PasscodeGate';
-import { RomanticScene3D } from './components/RomanticScene3D';
+import {
+  IntroPhaseState,
+  RomanticScene3D,
+  SceneTimelineState,
+} from './components/RomanticScene3D';
 import { AppConfig, AppStage } from './types';
 import { gentleAmbientPlayer } from './utils/ambientAudio';
 import {
+  loadAllPhotoBlobsFromDb,
   loadAudioBlobFromDb,
   loadConfig,
   saveConfig,
@@ -24,7 +30,9 @@ import {
 } from './utils/storage';
 
 const TOTAL_DURATION_MS = SHOW_DURATION_SECONDS * 1000;
-const CLIMAX_WINDOW_MS = 10_000;
+const ACT_2_START_MS = 20_000; // Hồi 2: 00:20 -> 00:45 (Ngọt ngào)
+const CLIMAX_WINDOW_MS = 15_000; // Hồi 3: 00:45 -> 01:00 (Cao trào & lắng đọng)
+const SERENE_START_MS = 55_000; // 00:55 -> 01:00 (Ánh hồng đào ấm áp & khép màn thư thái)
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(() => loadConfig());
@@ -33,20 +41,45 @@ export default function App() {
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
 
+  // Quản lý Phân cảnh Dạo đầu Điện ảnh, cú chuyển cảnh và bộ đếm lượt phát lại sạch sẽ
+  const [isIntroExiting, setIsIntroExiting] = useState<boolean>(false);
+  const [introRunKey, setIntroRunKey] = useState<number>(0);
+  const [showRunKey, setShowRunKey] = useState<number>(0);
+  const introExitTimerRef = useRef<number | null>(null);
+  const introPhaseRef = useRef<IntroPhaseState>({
+    active: false,
+    progress: 0,
+    converging: false,
+  });
+  const sceneTimelineRef = useRef<SceneTimelineState>({
+    elapsedMs: 0,
+    stage: 'locked',
+    runKey: 0,
+  });
+
   // Bảo vệ trình chỉnh sửa bằng mật khẩu 4 số (2815)
   const [showEditorPinGate, setShowEditorPinGate] = useState<boolean>(false);
   const [showEditorModal, setShowEditorModal] = useState<boolean>(false);
 
-  // Quản lý nguồn âm thanh tải lên từ thiết bị (IndexedDB / Data URL)
-  const [customAudioUrl, setCustomAudioUrl] = useState<string | null>(
-    () => config.audio.inlineDataUrl || null
-  );
+  // Quản lý nguồn âm thanh vĩnh viễn (Link URL cố định / IndexedDB / Data URL cũ)
+  const [customAudioUrl, setCustomAudioUrl] = useState<string | null>(() => {
+    if (config.audio.sourceType === 'url' && config.audio.url) {
+      return config.audio.url;
+    }
+    return config.audio.inlineDataUrl || null;
+  });
+
+  // Quản lý nguồn ảnh nhị phân khôi phục từ IndexedDB (không lưu blob URL tạm vào localStorage)
+  const [resolvedPhotoSrcs, setResolvedPhotoSrcs] = useState<Record<string, string>>({});
+  const photoObjectUrlsRef = useRef<Record<string, string>>({});
+
   const [storageWarning, setStorageWarning] = useState<string>('');
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
 
-  // Theo dõi ảnh trước đó để thực hiện hiệu ứng chuyển ảnh mờ dần đan xen (crossfade) kiểu thước phim
+  // Theo dõi ảnh trước đó để thực hiện hiệu ứng chuyển ảnh mờ dần đan xen (crossfade) đồng bộ tạm dừng
   const [outgoingPhotoIndex, setOutgoingPhotoIndex] = useState<number | null>(null);
   const prevPhotoIndexRef = useRef<number>(0);
+  const crossfadeRemainingMsRef = useRef<number>(0);
 
   // Ref điều khiển độ nghiêng 3D và hào quang phản ứng nhịp nhạc (không gây re-render hay rung chữ)
   const photoTiltRef = useRef<HTMLDivElement | null>(null);
@@ -57,10 +90,66 @@ export default function App() {
   const objectUrlRef = useRef<string | null>(null);
   const lastTickRef = useRef<number | null>(null);
 
-  // Khôi phục file nhạc từ IndexedDB nếu đã tải lên ở phiên trước
+  // Khôi phục toàn bộ ảnh đã tải lên từ IndexedDB khi mở hoặc tải lại trang (F5)
   useEffect(() => {
     let cancelled = false;
-    if (config.audio.hasCustomAudio && !config.audio.inlineDataUrl) {
+    const activeIds = new Set(config.photos.map((p) => p.id));
+    let changed = false;
+
+    Object.keys(photoObjectUrlsRef.current).forEach((id) => {
+      if (!activeIds.has(id)) {
+        URL.revokeObjectURL(photoObjectUrlsRef.current[id]);
+        delete photoObjectUrlsRef.current[id];
+        changed = true;
+      }
+    });
+
+    if (changed) {
+      setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
+    }
+
+    const missingIds = config.photos
+      .filter((p) => p.storageKind === 'indexeddb' && !photoObjectUrlsRef.current[p.id])
+      .map((p) => p.id);
+
+    if (missingIds.length > 0) {
+      void loadAllPhotoBlobsFromDb(missingIds).then((blobs) => {
+        if (cancelled) return;
+        let loadedAny = false;
+        Object.entries(blobs).forEach(([id, blob]) => {
+          if (!photoObjectUrlsRef.current[id]) {
+            photoObjectUrlsRef.current[id] = URL.createObjectURL(blob);
+            loadedAny = true;
+          }
+        });
+        if (loadedAny) {
+          setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [config.photos]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(photoObjectUrlsRef.current).forEach((url) => URL.revokeObjectURL(url));
+      photoObjectUrlsRef.current = {};
+    };
+  }, []);
+
+  // Khôi phục file nhạc từ IndexedDB hoặc link nhạc vĩnh viễn khi mở / tải lại trang (F5)
+  useEffect(() => {
+    let cancelled = false;
+
+    if (config.audio.sourceType === 'url' && config.audio.url) {
+      setCustomAudioUrl(config.audio.url);
+      return;
+    }
+
+    if (config.audio.hasCustomAudio && config.audio.sourceType === 'upload' && !config.audio.inlineDataUrl) {
       void loadAudioBlobFromDb().then((blob) => {
         if (cancelled || !blob) return;
         const url = URL.createObjectURL(blob);
@@ -70,15 +159,23 @@ export default function App() {
         objectUrlRef.current = url;
         setCustomAudioUrl(url);
       });
+    } else if (!config.audio.hasCustomAudio) {
+      setCustomAudioUrl(null);
     }
+
     return () => {
       cancelled = true;
+    };
+  }, [config.audio.hasCustomAudio, config.audio.sourceType, config.audio.url, config.audio.inlineDataUrl]);
+
+  useEffect(() => {
+    return () => {
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
       }
     };
-  }, [config.audio.hasCustomAudio, config.audio.inlineDataUrl]);
+  }, []);
 
   // Lưu cấu hình vào localStorage mỗi khi có chỉnh sửa
   const handleSaveConfig = useCallback((next: AppConfig) => {
@@ -94,13 +191,14 @@ export default function App() {
     }
   }, []);
 
-  // Điều khiển phát / tạm dừng âm thanh đồng bộ với trạng thái sân khấu
+  // Điều khiển phát / tạm dừng âm thanh đồng bộ với trạng thái sân khấu (có fade-in khi mở màn Dạo đầu)
   const syncAudioPlayback = useCallback(
-    (shouldPlay: boolean, muted: boolean, audioSrc: string | null) => {
+    (shouldPlay: boolean, muted: boolean, audioSrc: string | null, fadeIn = false) => {
       const audioEl = audioRef.current;
 
       if (!shouldPlay || muted) {
         gentleAmbientPlayer.stop();
+        gentleAmbientPlayer.cancelAudioElementFade();
         if (audioEl && !audioEl.paused) {
           audioEl.pause();
         }
@@ -109,33 +207,43 @@ export default function App() {
 
       if (audioSrc && audioEl) {
         gentleAmbientPlayer.stop();
-        if (audioEl.src !== audioSrc) {
+        const isSwitchingSource = audioEl.src !== audioSrc;
+        if (isSwitchingSource) {
           audioEl.src = audioSrc;
         }
         gentleAmbientPlayer.attachAudioElement(audioEl);
+        const shouldFade = fadeIn && (audioEl.paused || isSwitchingSource);
+        if (shouldFade) {
+          gentleAmbientPlayer.fadeInAudioElement(audioEl, 2400);
+        }
         void audioEl.play().catch(() => {
           // Trình duyệt có thể chặn nếu chưa có thao tác trực tiếp; có thể bấm nút loa để bật lại
         });
       } else {
+        gentleAmbientPlayer.cancelAudioElementFade();
         if (audioEl && !audioEl.paused) {
           audioEl.pause();
         }
-        gentleAmbientPlayer.start();
+        gentleAmbientPlayer.start(fadeIn ? 2.2 : 0.4);
       }
     },
     []
   );
 
-  // Tự động đồng bộ audio khi stage, pause, mute hoặc nguồn nhạc thay đổi
+  // Tự động đồng bộ audio khi stage, pause, mute hoặc nguồn nhạc thay đổi (phát liền mạch từ Dạo đầu -> 60 giây)
   useEffect(() => {
     const effectivelyPaused = isPaused || showEditorPinGate || showEditorModal;
-    const shouldPlay = stage === 'playing' && !effectivelyPaused;
-    syncAudioPlayback(shouldPlay, isMuted, customAudioUrl);
+    const shouldPlay = (stage === 'intro' || stage === 'playing') && !effectivelyPaused;
+    syncAudioPlayback(shouldPlay, isMuted, customAudioUrl, false);
   }, [stage, isPaused, isMuted, customAudioUrl, showEditorPinGate, showEditorModal, syncAudioPlayback]);
 
   useEffect(() => {
     return () => {
       gentleAmbientPlayer.stop();
+      gentleAmbientPlayer.cancelAudioElementFade();
+      if (introExitTimerRef.current !== null) {
+        window.clearTimeout(introExitTimerRef.current);
+      }
     };
   }, []);
 
@@ -173,7 +281,7 @@ export default function App() {
 
   // Chuyển động nghiêng 3D nhẹ & Hào quang phản ứng theo nhịp nhạc (Audio-Reactive Glow)
   useEffect(() => {
-    if (stage !== 'playing') {
+    if (stage !== 'intro' && stage !== 'playing') {
       beatLevelRef.current = 0;
       return;
     }
@@ -258,23 +366,104 @@ export default function App() {
     };
   }, [stage, isPaused, isMuted, showEditorPinGate, showEditorModal]);
 
-  // Xử lý mở khóa màn hình chính (2815) -> bắt đầu phát nhạc & đếm 60 giây ngay
+  // Xử lý mở khóa màn hình chính (2815) -> vào Phân cảnh Dạo đầu Điện ảnh và fade-in nhạc nền
   const handleUnlockApp = useCallback(() => {
+    if (introExitTimerRef.current !== null) {
+      window.clearTimeout(introExitTimerRef.current);
+      introExitTimerRef.current = null;
+    }
     prevPhotoIndexRef.current = 0;
+    crossfadeRemainingMsRef.current = 0;
+    beatLevelRef.current = 0;
     setOutgoingPhotoIndex(null);
     setElapsedMs(0);
     setIsPaused(false);
+    setIsIntroExiting(false);
+    introPhaseRef.current = { active: true, progress: 0, converging: false };
+    setShowRunKey((k) => k + 1);
+    setIntroRunKey((k) => k + 1);
+    setStage('intro');
+    syncAudioPlayback(true, isMuted, customAudioUrl, true);
+  }, [customAudioUrl, isMuted, syncAudioPlayback]);
+
+  // Chuyển cảnh lóe sáng hồng ấm áp (bloom crossfade) từ Phần dạo đầu sang màn hình 60 giây chính
+  const handleCompleteIntro = useCallback(() => {
+    if (introExitTimerRef.current !== null) {
+      window.clearTimeout(introExitTimerRef.current);
+    }
+    prevPhotoIndexRef.current = 0;
+    crossfadeRemainingMsRef.current = 0;
+    setOutgoingPhotoIndex(null);
+    setElapsedMs(0);
+    setIsPaused(false);
+    setIsIntroExiting(true);
+    introPhaseRef.current.active = false;
+    introPhaseRef.current.converging = false;
     setStage('playing');
-    syncAudioPlayback(true, isMuted, customAudioUrl);
+    introExitTimerRef.current = window.setTimeout(() => {
+      setIsIntroExiting(false);
+      introExitTimerRef.current = null;
+    }, 880);
+  }, []);
+
+  // Phát lại từ đầu: reset sạch sẽ đồng hồ, nhạc nền, chuyển cảnh và toàn bộ hiệu ứng
+  const handleReplayIntro = useCallback(() => {
+    if (introExitTimerRef.current !== null) {
+      window.clearTimeout(introExitTimerRef.current);
+      introExitTimerRef.current = null;
+    }
+    setShowEditorModal(false);
+    setShowEditorPinGate(false);
+    prevPhotoIndexRef.current = 0;
+    crossfadeRemainingMsRef.current = 0;
+    beatLevelRef.current = 0;
+    if (photoTiltRef.current) {
+      photoTiltRef.current.style.transform = '';
+    }
+    if (audioRef.current) {
+      try {
+        audioRef.current.currentTime = 0;
+      } catch {
+        // Bỏ qua nếu trình duyệt chưa sẵn sàng seek
+      }
+    }
+    setOutgoingPhotoIndex(null);
+    setElapsedMs(0);
+    setIsPaused(false);
+    setIsIntroExiting(false);
+    introPhaseRef.current = { active: true, progress: 0, converging: false };
+    setShowRunKey((k) => k + 1);
+    setIntroRunKey((k) => k + 1);
+    setStage('intro');
+    syncAudioPlayback(true, isMuted, customAudioUrl, true);
   }, [customAudioUrl, isMuted, syncAudioPlayback]);
 
   const handleReplay = useCallback(() => {
+    if (introExitTimerRef.current !== null) {
+      window.clearTimeout(introExitTimerRef.current);
+      introExitTimerRef.current = null;
+    }
+    setIsIntroExiting(false);
+    introPhaseRef.current = { active: false, progress: 1, converging: false };
     prevPhotoIndexRef.current = 0;
+    crossfadeRemainingMsRef.current = 0;
+    beatLevelRef.current = 0;
+    if (photoTiltRef.current) {
+      photoTiltRef.current.style.transform = '';
+    }
+    if (audioRef.current) {
+      try {
+        audioRef.current.currentTime = 0;
+      } catch {
+        // Bỏ qua nếu trình duyệt chưa sẵn sàng seek
+      }
+    }
     setOutgoingPhotoIndex(null);
     setElapsedMs(0);
     setIsPaused(false);
+    setShowRunKey((k) => k + 1);
     setStage('playing');
-    syncAudioPlayback(true, isMuted, customAudioUrl);
+    syncAudioPlayback(true, isMuted, customAudioUrl, false);
   }, [customAudioUrl, isMuted, syncAudioPlayback]);
 
   // Touch-to-pause trên sân khấu chính
@@ -282,6 +471,15 @@ export default function App() {
     if (stage !== 'playing' || showEditorPinGate || showEditorModal) return;
     setIsPaused((prev) => !prev);
   }, [stage, showEditorModal, showEditorPinGate]);
+
+  const handlePhotoBlobStored = useCallback((id: string, blob: Blob) => {
+    const prev = photoObjectUrlsRef.current[id];
+    if (prev) {
+      URL.revokeObjectURL(prev);
+    }
+    photoObjectUrlsRef.current[id] = URL.createObjectURL(blob);
+    setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
+  }, []);
 
   const handleAudioUpdated = useCallback((nextUrl: string | null) => {
     if (objectUrlRef.current && objectUrlRef.current !== nextUrl) {
@@ -318,10 +516,13 @@ export default function App() {
     return Math.min(count - 1, Math.floor(elapsedMs / intervalMs));
   }, [config.photos.length, elapsedMs]);
 
-  // Kích hoạt hiệu ứng crossfade đan xen mỗi khi đổi sang ảnh tiếp theo
+  const effectivelyPaused = isPaused || showEditorPinGate || showEditorModal;
+
+  // Kích hoạt hiệu ứng crossfade đan xen mỗi khi đổi sang ảnh tiếp theo (tạm dừng chính xác theo frame)
   useEffect(() => {
     if (stage !== 'playing') {
       prevPhotoIndexRef.current = activePhotoIndex;
+      crossfadeRemainingMsRef.current = 0;
       setOutgoingPhotoIndex(null);
       return;
     }
@@ -329,46 +530,105 @@ export default function App() {
     if (prevPhotoIndexRef.current !== activePhotoIndex) {
       const prevIdx = prevPhotoIndexRef.current;
       prevPhotoIndexRef.current = activePhotoIndex;
+      crossfadeRemainingMsRef.current = 1300;
       setOutgoingPhotoIndex(prevIdx);
-      const timer = window.setTimeout(() => {
-        setOutgoingPhotoIndex((curr) => (curr === prevIdx ? null : curr));
-      }, 1300);
-      return () => window.clearTimeout(timer);
     }
   }, [activePhotoIndex, stage]);
 
-  const effectivelyPaused = isPaused || showEditorPinGate || showEditorModal;
+  useEffect(() => {
+    if (stage !== 'playing' || outgoingPhotoIndex === null || effectivelyPaused) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastNow = performance.now();
+
+    const stepCrossfade = (now: number) => {
+      const delta = now - lastNow;
+      lastNow = now;
+      crossfadeRemainingMsRef.current = Math.max(0, crossfadeRemainingMsRef.current - delta);
+      if (crossfadeRemainingMsRef.current <= 0) {
+        setOutgoingPhotoIndex(null);
+        return;
+      }
+      rafId = window.requestAnimationFrame(stepCrossfade);
+    };
+
+    rafId = window.requestAnimationFrame(stepCrossfade);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [stage, outgoingPhotoIndex, effectivelyPaused]);
+
   const remainingSeconds = Math.max(0, Math.ceil((TOTAL_DURATION_MS - elapsedMs) / 1000));
   const formattedCountdown = `00:${String(remainingSeconds).padStart(2, '0')}`;
   const progressRatio = Math.min(1, Math.max(0, elapsedMs / TOTAL_DURATION_MS));
 
-  // Cao trào lãng mạn trong 10 giây cuối cùng (00:10 -> 00:00)
-  const isClimax = stage === 'playing' && elapsedMs >= TOTAL_DURATION_MS - CLIMAX_WINDOW_MS;
+  // Dựng phim 3 hồi cảm xúc trong 60 giây:
+  // - Hồi 1 (00:00 – 00:20): Dịu dàng
+  // - Hồi 2 (00:20 – 00:45): Ngọt ngào
+  // - Hồi 3 (00:45 – 01:00): Làm dịu chữ chạy (00:45-00:55) -> Ánh hồng đào ấm áp & lắng đọng (00:55-01:00)
+  const sceneAct: 1 | 2 | 3 =
+    elapsedMs >= TOTAL_DURATION_MS - CLIMAX_WINDOW_MS
+      ? 3
+      : elapsedMs >= ACT_2_START_MS
+        ? 2
+        : 1;
+  const isActTwoOrHigher = stage === 'playing' && sceneAct >= 2;
+  const isClimax = stage === 'playing' && sceneAct === 3;
+  const isSereneFinal = stage === 'playing' && elapsedMs >= SERENE_START_MS;
 
-  // Giảm nhẹ độ nổi bật của chữ chạy xung quanh khi đang tạm dừng hoặc đang ở 10 giây cao trào
-  const marqueeDimClass = isClimax
-    ? 'opacity-20'
-    : isPaused
-      ? 'opacity-35'
-      : 'opacity-100';
+  const endingWarmProgress = isClimax
+    ? Math.min(1, Math.max(0, (elapsedMs - (TOTAL_DURATION_MS - CLIMAX_WINDOW_MS)) / 10_000))
+    : 0;
+  const sereneProgress = isSereneFinal
+    ? Math.min(1, Math.max(0, (elapsedMs - SERENE_START_MS) / (TOTAL_DURATION_MS - SERENE_START_MS)))
+    : 0;
+  const finaleFadePrep = isSereneFinal
+    ? Math.min(1, Math.max(0, (elapsedMs - (TOTAL_DURATION_MS - 900)) / 900))
+    : 0;
+
+  // Đồng bộ dữ liệu thời gian chuẩn xác cho không gian 3D mà không tạo thêm re-render
+  sceneTimelineRef.current.elapsedMs = elapsedMs;
+  sceneTimelineRef.current.stage = stage;
+  sceneTimelineRef.current.runKey = showRunKey;
+
+  // Làm dịu tốc độ và độ tương phản chữ chạy ở 00:45-00:55 và lắng nhẹ ở 00:55-01:00
+  const marqueePlaybackRate = isSereneFinal ? 0.42 : isClimax ? 0.62 : 1;
+  const marqueeDimOpacity = isSereneFinal
+    ? 0.18
+    : isClimax
+      ? Number((0.42 - endingWarmProgress * 0.14).toFixed(2))
+      : isPaused
+        ? 0.35
+        : 1;
 
   const currentPhoto = config.photos[activePhotoIndex] ?? config.photos[0];
   const outgoingPhoto = outgoingPhotoIndex !== null ? config.photos[outgoingPhotoIndex] ?? null : null;
+  const currentPhotoSrc = currentPhoto ? resolvedPhotoSrcs[currentPhoto.id] ?? currentPhoto.src : '';
+  const outgoingPhotoSrc = outgoingPhoto
+    ? resolvedPhotoSrcs[outgoingPhoto.id] ?? outgoingPhoto.src
+    : '';
   const isCurrentPhotoBroken = currentPhoto ? Boolean(brokenPhotoIds[currentPhoto.id]) : false;
   const isOutgoingPhotoBroken = outgoingPhoto ? Boolean(brokenPhotoIds[outgoingPhoto.id]) : false;
   const kenBurnsClass = activePhotoIndex % 2 === 0 ? 'animate-ken-burns-in' : 'animate-ken-burns-out';
+  const audioElementKey =
+    customAudioUrl && !gentleAmbientPlayer.canAnalyzeSrc(customAudioUrl)
+      ? 'external-url-audio'
+      : 'local-analyzable-audio';
 
   return (
     <div className="relative min-h-dvh w-full text-[#3B1724] flex flex-col">
       {/* Không gian 3D hồng pastel (ngân hà, bong bóng pha lê hồng, trái tim 3D, chạm bung tim & gợn sóng) */}
       <RomanticScene3D
+        sceneAct={stage === 'playing' ? sceneAct : stage === 'finished' ? 3 : 1}
         isClimax={isClimax}
         isPaused={effectivelyPaused}
         beatLevelRef={beatLevelRef}
+        introPhaseRef={introPhaseRef}
+        timelineRef={sceneTimelineRef}
       />
 
-      {/* Thẻ audio ẩn phục vụ phát nhạc nền MP3/WAV/M4A */}
-      <audio ref={audioRef} loop preload="auto" playsInline />
+      {/* Thẻ audio ẩn phục vụ phát nhạc nền (tự tách riêng khi dùng link ngoài để tránh CORS chặn âm thanh) */}
+      <audio key={audioElementKey} ref={audioRef} loop preload="auto" playsInline />
 
       {stage === 'locked' && (
         <PasscodeGate
@@ -379,8 +639,36 @@ export default function App() {
         />
       )}
 
+      {(stage === 'intro' || isIntroExiting) && (
+        <IntroStage
+          key={introRunKey}
+          lines={config.introLines}
+          anniversaryLabel={config.anniversaryLabel}
+          isPaused={showEditorPinGate || showEditorModal}
+          isMuted={isMuted}
+          isExiting={isIntroExiting}
+          introPhaseRef={introPhaseRef}
+          onToggleMute={() => setIsMuted((m) => !m)}
+          onOpenEditor={() => setShowEditorPinGate(true)}
+          onComplete={handleCompleteIntro}
+        />
+      )}
+
       {stage === 'playing' && (
-        <div className="relative z-10 h-dvh w-full flex flex-col overflow-hidden">
+        <div
+          key={showRunKey}
+          className="relative z-10 h-dvh w-full flex flex-col overflow-hidden animate-stage-enter"
+        >
+          {/* Ánh sáng hồng đào ấm áp lan tỏa nhẹ nhàng trong 5 giây cuối (00:55 -> 01:00), dừng chuẩn xác khi tạm dừng */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0"
+            style={{
+              opacity: Number((sereneProgress * 0.56).toFixed(3)),
+              background:
+                'radial-gradient(circle at 50% 48%, rgba(255, 224, 198, 0.72) 0%, rgba(255, 198, 210, 0.48) 44%, rgba(255, 222, 208, 0.28) 76%, rgba(255, 240, 234, 0.14) 100%)',
+            }}
+          />
           {/* Thanh điều khiển trên cùng tối giản, không dùng backdrop-blur trên WebGL */}
           <header className="relative z-20 shrink-0 bg-[#FFF5F9]/92 border-b border-[#F3CEDC]/90">
             <div className="max-w-7xl mx-auto px-4 sm:px-6 h-13 sm:h-14 flex items-center justify-between gap-4">
@@ -440,21 +728,26 @@ export default function App() {
 
           {/* Sân khấu trình diễn: chạm nền bung tim & gợn sóng 3D, chỉ chạm vào khung ảnh mới tạm dừng/tiếp tục */}
           <main className="relative flex-1 flex flex-col justify-between py-1 sm:py-2.5 overflow-hidden touch-none select-none">
-            {/* Dải chữ chạy ngang phía trên khung ảnh */}
+            {/* Dải chữ chạy ngang phía trên khung ảnh (dịu nhẹ tốc độ & tương phản ở 00:45 -> 01:00) */}
             <section
-              className={`shrink-0 space-y-0.5 transition-opacity duration-700 ${marqueeDimClass}`}
+              className="shrink-0 space-y-0.5 transition-opacity duration-700"
+              style={{ opacity: marqueeDimOpacity }}
             >
               <MarqueeLane
+                key={`top-1-${showRunKey}`}
                 items={marqueeLanes[0]}
                 direction="left"
                 secondsPerChar={0.27}
+                playbackRate={marqueePlaybackRate}
                 isPaused={effectivelyPaused}
                 variant="serif"
               />
               <MarqueeLane
+                key={`top-2-${showRunKey}`}
                 items={marqueeLanes[1]}
                 direction="right"
                 secondsPerChar={0.31}
+                playbackRate={marqueePlaybackRate}
                 isPaused={effectivelyPaused}
                 variant="sans"
               />
@@ -469,9 +762,26 @@ export default function App() {
               )}
 
               <div className="w-full flex items-center justify-center gap-2 sm:gap-3.5 md:gap-5 lg:gap-7 xl:gap-9">
-                {/* Dòng chữ cố định bên trái khung ảnh (đứng yên rõ nét) */}
-                <div className="shrink-0 flex items-center justify-center [writing-mode:vertical-rl] rotate-180 sm:[writing-mode:horizontal-tb] sm:rotate-0">
-                  <div className="animate-love-pulse font-display italic font-semibold text-[14px] sm:text-[15px] md:text-base lg:text-xl xl:text-2xl text-[#8A1745] text-center leading-snug tracking-wide drop-shadow-[0_0_12px_rgba(255,255,255,0.92)] select-none">
+                {/* Dòng chữ cố định bên trái khung ảnh (đứng yên hoàn toàn, nổi bật hơn từ Hồi 2) */}
+                <div className="relative shrink-0 flex items-center justify-center [writing-mode:vertical-rl] rotate-180 sm:[writing-mode:horizontal-tb] sm:rotate-0">
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute -inset-3 rounded-full blur-xl transition-opacity duration-1000 ${
+                      isActTwoOrHigher ? 'opacity-90' : 'opacity-0'
+                    }`}
+                    style={{
+                      background:
+                        'radial-gradient(circle, rgba(255,232,240,0.85) 0%, rgba(255,190,218,0.35) 55%, transparent 80%)',
+                    }}
+                  />
+                  <div
+                    className={`relative animate-love-pulse font-display italic font-semibold text-[14px] sm:text-[15px] md:text-base lg:text-xl xl:text-2xl text-center leading-snug tracking-wide select-none transition-colors duration-700 ${
+                      isActTwoOrHigher
+                        ? 'text-[#730C36] drop-shadow-[0_0_18px_rgba(255,255,255,0.98)]'
+                        : 'text-[#8A1745] drop-shadow-[0_0_12px_rgba(255,255,255,0.92)]'
+                    }`}
+                    style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
+                  >
                     <span className="block whitespace-nowrap">Bi yêuuuuu vợ nhiềuuu,</span>
                     <span className="block whitespace-nowrap">mãi yêuu vợ của biii</span>
                   </div>
@@ -646,26 +956,32 @@ export default function App() {
                       }`}
                     >
                       {/* Ảnh cũ mờ dần đan xen có chiều sâu 3D (crossfade out) */}
-                      {outgoingPhoto && !isOutgoingPhotoBroken && outgoingPhotoIndex !== activePhotoIndex && (
-                        <div className="absolute inset-0 z-0 flex items-center justify-center pointer-events-none animate-film-out">
-                          <img
-                            src={outgoingPhoto.src}
-                            alt=""
-                            aria-hidden="true"
-                            referrerPolicy="no-referrer"
-                            className={`max-w-full max-h-full object-contain ${
-                              (outgoingPhotoIndex ?? 0) % 2 === 0
-                                ? 'animate-ken-burns-in'
-                                : 'animate-ken-burns-out'
-                            }`}
+                      {outgoingPhoto &&
+                        outgoingPhotoSrc &&
+                        !isOutgoingPhotoBroken &&
+                        outgoingPhotoIndex !== activePhotoIndex && (
+                          <div
+                            className="absolute inset-0 z-0 flex items-center justify-center pointer-events-none animate-film-out"
                             style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
-                          />
-                        </div>
-                      )}
+                          >
+                            <img
+                              src={outgoingPhotoSrc}
+                              alt=""
+                              aria-hidden="true"
+                              referrerPolicy="no-referrer"
+                              className={`max-w-full max-h-full object-contain ${
+                                (outgoingPhotoIndex ?? 0) % 2 === 0
+                                  ? 'animate-ken-burns-in'
+                                  : 'animate-ken-burns-out'
+                              }`}
+                              style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
+                            />
+                          </div>
+                        )}
 
                       {/* Ảnh hiện tại (crossfade 3D in + Ken Burns zoom cực chậm kiểu thước phim, ôm chuẩn tỷ lệ ảnh gốc) */}
                       {!currentPhoto || isCurrentPhotoBroken ? (
-                        <div className="relative z-10 w-[210px] sm:w-[290px] md:w-[340px] h-[180px] sm:h-[230px] flex flex-col items-center justify-center p-5 text-center bg-gradient-to-br from-[#FFF2F6] to-[#FFE3DC] text-[#6E3B4D]">
+                        <div className="relative z-10 w-[200px] sm:w-[290px] md:w-[340px] h-[170px] sm:h-[230px] flex flex-col items-center justify-center p-5 text-center bg-gradient-to-br from-[#FFF2F6] to-[#FFE3DC] text-[#6E3B4D]">
                           <ImageOff className="w-8 h-8 mb-2 text-[#D6336C]/65" />
                           <p className="text-sm font-medium text-[#3B1724]">
                             Không thể tải ảnh từ đường dẫn này
@@ -674,15 +990,18 @@ export default function App() {
                             Vợ yêu có thể mở mục Chỉnh sửa để chọn ảnh khác.
                           </p>
                         </div>
+                      ) : !currentPhotoSrc ? (
+                        <div className="relative z-10 w-[200px] sm:w-[280px] h-[190px] sm:h-[250px] bg-gradient-to-br from-[#FFF6F9] to-[#FFE8F0]" />
                       ) : (
                         <div
                           key={currentPhoto.id}
                           className={`relative z-10 inline-flex items-center justify-center ${
                             outgoingPhotoIndex !== null ? 'animate-film-in' : ''
                           }`}
+                          style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
                         >
                           <img
-                            src={currentPhoto.src}
+                            src={currentPhotoSrc}
                             alt={
                               currentPhoto.caption || `Ảnh kỷ niệm của vợ yêu ${activePhotoIndex + 1}`
                             }
@@ -690,7 +1009,7 @@ export default function App() {
                             onError={() =>
                               setBrokenPhotoIds((prev) => ({ ...prev, [currentPhoto.id]: true }))
                             }
-                            className={`block w-auto h-auto max-w-[64vw] sm:max-w-[290px] md:max-w-[380px] lg:max-w-[480px] xl:max-w-[560px] max-h-[36dvh] sm:max-h-[40dvh] md:max-h-[43dvh] object-contain ${kenBurnsClass}`}
+                            className={`block w-auto h-auto max-w-[58vw] sm:max-w-[290px] md:max-w-[380px] lg:max-w-[480px] xl:max-w-[560px] max-h-[34dvh] sm:max-h-[40dvh] md:max-h-[43dvh] object-contain ${kenBurnsClass}`}
                             style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
                           />
                         </div>
@@ -721,9 +1040,9 @@ export default function App() {
                         'linear-gradient(to bottom, rgba(0,0,0,0.68) 0%, rgba(0,0,0,0.22) 56%, transparent 100%)',
                     }}
                   >
-                    {currentPhoto && !isCurrentPhotoBroken ? (
+                    {currentPhotoSrc && !isCurrentPhotoBroken ? (
                       <img
-                        src={currentPhoto.src}
+                        src={currentPhotoSrc}
                         alt=""
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover object-bottom opacity-45 blur-[1.4px] animate-water-sway"
@@ -753,19 +1072,39 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Dòng chữ cố định bên phải khung ảnh */}
-                <div className="shrink-0 flex items-center justify-center [writing-mode:vertical-rl] sm:[writing-mode:horizontal-tb]">
-                  <div className="animate-love-pulse font-display italic font-semibold text-[14px] sm:text-[15px] md:text-base lg:text-xl xl:text-2xl text-[#8A1745] text-center leading-snug tracking-wide drop-shadow-[0_0_12px_rgba(255,255,255,0.92)] select-none">
+                {/* Dòng chữ cố định bên phải khung ảnh (đứng yên hoàn toàn, nổi bật hơn từ Hồi 2) */}
+                <div className="relative shrink-0 flex items-center justify-center [writing-mode:vertical-rl] sm:[writing-mode:horizontal-tb]">
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute -inset-3 rounded-full blur-xl transition-opacity duration-1000 ${
+                      isActTwoOrHigher ? 'opacity-90' : 'opacity-0'
+                    }`}
+                    style={{
+                      background:
+                        'radial-gradient(circle, rgba(255,232,240,0.85) 0%, rgba(255,190,218,0.35) 55%, transparent 80%)',
+                    }}
+                  />
+                  <div
+                    className={`relative animate-love-pulse font-display italic font-semibold text-[14px] sm:text-[15px] md:text-base lg:text-xl xl:text-2xl text-center leading-snug tracking-wide select-none transition-colors duration-700 ${
+                      isActTwoOrHigher
+                        ? 'text-[#730C36] drop-shadow-[0_0_18px_rgba(255,255,255,0.98)]'
+                        : 'text-[#8A1745] drop-shadow-[0_0_12px_rgba(255,255,255,0.92)]'
+                    }`}
+                    style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
+                  >
                     <span className="block whitespace-nowrap">Bi yêuuuuu vợ nhiềuuu,</span>
                     <span className="block whitespace-nowrap">mãi yêuu vợ của biii</span>
                   </div>
                 </div>
               </div>
 
-              {/* Khu vực chú thích ảnh / Thông điệp cao trào ở 10 giây cuối */}
+              {/* Khu vực chú thích ảnh / Thông điệp cao trào ở Phần sau (00:45 -> 01:00) */}
               <div className="mt-2 sm:mt-2.5 text-center max-w-xl px-3">
                 {isClimax ? (
-                  <div className="animate-climax-enter px-4 py-2 rounded-2xl bg-white/92 border border-[#F6CBD9] shadow-[0_8px_24px_-8px_rgba(214,51,108,0.22)]">
+                  <div
+                    className="animate-climax-enter px-4 py-2 rounded-2xl bg-[#FFFDFC]/92 border border-[#F6CBD9] shadow-[0_10px_28px_-8px_rgba(214,51,108,0.24),0_0_24px_rgba(255,212,188,0.55)]"
+                    style={{ animationPlayState: effectivelyPaused ? 'paused' : 'running' }}
+                  >
                     <p className="font-display italic font-semibold text-[15px] sm:text-lg md:text-xl text-[#7A143D] leading-snug">
                       {config.climaxMessage}
                     </p>
@@ -799,94 +1138,61 @@ export default function App() {
               </div>
             </section>
 
-            {/* Dải chữ chạy ngang phía dưới khung ảnh */}
+            {/* Dải chữ chạy ngang phía dưới khung ảnh (dịu nhẹ tốc độ & tương phản ở 00:45 -> 01:00) */}
             <section
-              className={`shrink-0 space-y-0.5 transition-opacity duration-700 ${marqueeDimClass}`}
+              className="shrink-0 space-y-0.5 transition-opacity duration-700"
+              style={{ opacity: marqueeDimOpacity }}
             >
               <MarqueeLane
+                key={`bottom-1-${showRunKey}`}
                 items={marqueeLanes[2]}
                 direction="right"
                 secondsPerChar={0.28}
+                playbackRate={marqueePlaybackRate}
                 isPaused={effectivelyPaused}
                 variant="serif"
               />
               <MarqueeLane
+                key={`bottom-2-${showRunKey}`}
                 items={marqueeLanes[3]}
                 direction="left"
                 secondsPerChar={0.32}
+                playbackRate={marqueePlaybackRate}
                 isPaused={effectivelyPaused}
                 variant="sans"
               />
             </section>
           </main>
+
+          {/* Màn ánh sáng hồng kem ấm áp khép lại mượt mà ngay trước khi mở Tấm thiệp lời yêu ở giây 60 */}
+          {finaleFadePrep > 0 && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-30"
+              style={{
+                opacity: Number((finaleFadePrep * 0.78).toFixed(3)),
+                background:
+                  'radial-gradient(circle at 50% 50%, rgba(255, 249, 244, 0.96) 0%, rgba(255, 224, 214, 0.88) 52%, rgba(255, 206, 222, 0.76) 100%)',
+              }}
+            />
+          )}
         </div>
       )}
 
-      {/* Tấm thiệp lãng mạn kèm "Thư nhắn cuối cùng" dành cho vợ yêu khi hoàn tất 60 giây */}
+      {/* Màn kết thúc kiểu "Tấm thiệp lời yêu" dành riêng cho vợ yêu khi chạm mốc 60 giây */}
       {stage === 'finished' && (
-        <main className="relative z-10 min-h-dvh w-full flex items-center justify-center p-4 sm:p-8">
-          <div className="relative w-full max-w-2xl bg-white/95 border-2 border-white ring-1 ring-[#F4A7C0]/75 rounded-[28px] p-3 sm:p-4 shadow-[0_28px_75px_-18px_rgba(190,45,98,0.32),0_0_42px_rgba(255,190,210,0.58)]">
-            <div className="rounded-[20px] border border-[#F5CBD9]/85 bg-gradient-to-b from-[#FFFDFD] to-[#FFF6F9] px-5 py-7 sm:px-10 sm:py-10 text-center">
-              {config.anniversaryLabel.trim() && (
-                <div className="text-xs font-medium text-[#B82356] tracking-wide mb-4">
-                  {config.anniversaryLabel}
-                </div>
-              )}
-
-              <div className="inline-flex items-center justify-center rounded-2xl overflow-hidden bg-[#FFF2F6] border-2 border-white ring-1 ring-[#F4A7C0]/65 shadow-[0_14px_38px_-12px_rgba(214,51,108,0.28)] mb-6">
-                {currentPhoto && !isCurrentPhotoBroken ? (
-                  <img
-                    src={currentPhoto.src}
-                    alt={currentPhoto.caption || 'Khoảnh khắc kỷ niệm của vợ yêu'}
-                    referrerPolicy="no-referrer"
-                    className="block w-auto h-auto max-w-[74vw] sm:max-w-[360px] max-h-[30dvh] object-contain"
-                  />
-                ) : (
-                  <div className="w-56 h-40 flex items-center justify-center text-[#D6336C]">
-                    <Heart className="w-10 h-10 fill-[#D6336C]/20" />
-                  </div>
-                )}
-              </div>
-
-              <div className="text-xs font-medium text-[#8E4962] tracking-wide mb-2">
-                Thư nhắn cuối cùng dành cho vợ yêu
-              </div>
-
-              <h2 className="font-display text-2xl sm:text-4xl font-semibold text-[#3B1724] leading-tight text-balance">
-                {config.finaleTitle}
-              </h2>
-
-              <p className="mt-4 text-sm sm:text-base text-[#5C2438] leading-relaxed max-w-lg mx-auto whitespace-pre-line">
-                {config.finaleMessage}
-              </p>
-
-              <div className="mt-5 font-display italic text-lg text-[#8A1745]">
-                Bi yêuuuuu vợ nhiềuuu, mãi yêuu vợ của biii ♥
-              </div>
-
-              <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleReplay}
-                  className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-[#D6336C] text-white text-sm font-medium hover:bg-[#B82356] transition-colors flex items-center justify-center gap-2 shadow-sm"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Phát lại từ đầu</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowEditorPinGate(true)}
-                  className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-white border border-[#F3D2DE] text-sm font-medium text-[#3B1724] hover:bg-[#FFEBF2] transition-colors flex items-center justify-center gap-2"
-                >
-                  <SlidersHorizontal className="w-4 h-4 text-[#D6336C]" />
-                  <span>Chỉnh sửa kỷ niệm &amp; thư nhắn</span>
-                  <Lock className="w-3.5 h-3.5 text-[#8E596B]" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </main>
+        <FinaleCard
+          key={`finale-${showRunKey}`}
+          anniversaryLabel={config.anniversaryLabel}
+          finaleTitle={config.finaleTitle}
+          finaleMessage={config.finaleMessage}
+          photoSrc={currentPhotoSrc}
+          photoAlt={currentPhoto?.caption || 'Khoảnh khắc kỷ niệm của vợ yêu'}
+          isPhotoBroken={isCurrentPhotoBroken}
+          onReplayFromStart={handleReplayIntro}
+          onReplay60s={handleReplay}
+          onOpenSettings={() => setShowEditorPinGate(true)}
+        />
       )}
 
       {/* Cổng xác thực mật khẩu 2815 trước khi mở trình chỉnh sửa */}
@@ -907,8 +1213,12 @@ export default function App() {
       {showEditorModal && (
         <EditorModal
           config={config}
+          resolvedPhotoSrcs={resolvedPhotoSrcs}
+          resolvedAudioUrl={customAudioUrl}
           onSaveConfig={handleSaveConfig}
+          onPhotoBlobStored={handlePhotoBlobStored}
           onAudioUpdated={handleAudioUpdated}
+          onReplayIntro={handleReplayIntro}
           onClose={() => setShowEditorModal(false)}
         />
       )}

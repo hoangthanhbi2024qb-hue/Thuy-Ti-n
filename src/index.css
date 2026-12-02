@@ -315,6 +315,111 @@
   }
 }
 
+/* Hiệu ứng chuyển cảnh lóe sáng hồng ấm áp từ Phân cảnh Dạo đầu sang sân khấu 60 giây chính */
+@keyframes stage-crossfade-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes intro-halo-breathe {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.96;
+  }
+}
+
+/* Hiệu ứng ánh sáng quét ngang qua chữ điện ảnh (Light Sweep) */
+@keyframes cinematic-light-sweep {
+  0% {
+    transform: translate3d(-125%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  80% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(210%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+/* Hiệu ứng dải lụa ánh sáng uốn lượn mềm mại ở hậu cảnh */
+@keyframes silk-ribbon-sway {
+  0%,
+  100% {
+    transform: translate3d(-2%, 0, 0) scaleY(1);
+  }
+  50% {
+    transform: translate3d(2%, -10px, 0) scaleY(1.05);
+  }
+}
+
+/* Đốm sáng bokeh lớn mờ ảo ở tiền cảnh (Foreground Depth of Field) */
+@keyframes bokeh-fg-drift-a {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.1);
+  }
+}
+
+@keyframes bokeh-fg-drift-b {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1.05);
+  }
+  50% {
+    transform: translate3d(-26px, 20px, 0) scale(0.94);
+  }
+}
+
+/* Dải lụa kim tuyến hồng vẽ thành đường viền trái tim quanh câu thoại nhịp 3 */
+@keyframes draw-heart-ribbon {
+  0% {
+    stroke-dashoffset: 1000;
+    opacity: 0;
+  }
+  8% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+/* Các tia kim tuyến bung tỏa nhẹ khi đường viền trái tim hoàn tất */
+@keyframes ribbon-sparkle-pop {
+  0% {
+    transform: translate3d(-50%, -50%, 0) scale(0.4);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, -20px)), 0)
+      scale(1.15);
+    opacity: 0;
+  }
+}
+
 .animate-pin-shake {
   animation: pin-shake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
 }
@@ -418,6 +523,78 @@
   animation: light-thread-flow 3.6s linear infinite;
 }
 
+.animate-stage-enter {
+  animation: stage-crossfade-enter 0.95s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes finale-card-reveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.965);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes card-beat-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-finale-card {
+  will-change: transform, opacity;
+  animation: finale-card-reveal 1.15s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-card-beat {
+  will-change: transform, opacity;
+  animation: card-beat-enter 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-intro-halo {
+  will-change: transform, opacity;
+  animation: intro-halo-breathe 4.2s ease-in-out infinite;
+}
+
+.animate-light-sweep {
+  will-change: transform, opacity;
+  animation: cinematic-light-sweep 2.1s cubic-bezier(0.4, 0, 0.2, 1) 0.15s both;
+}
+
+.animate-silk-ribbon {
+  will-change: transform;
+  animation: silk-ribbon-sway 7.5s ease-in-out infinite;
+}
+
+.animate-bokeh-fg-a {
+  will-change: transform;
+  animation: bokeh-fg-drift-a 8.5s ease-in-out infinite;
+}
+
+.animate-bokeh-fg-b {
+  will-change: transform;
+  animation: bokeh-fg-drift-b 9.5s ease-in-out infinite;
+}
+
+.animate-heart-ribbon {
+  stroke-dasharray: 1000;
+  stroke-dashoffset: 1000;
+  animation: draw-heart-ribbon 1.65s cubic-bezier(0.37, 0, 0.22, 1) forwards;
+}
+
+.animate-ribbon-sparkle {
+  will-change: transform, opacity;
+  animation: ribbon-sparkle-pop 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 .marquee-track-left {
   display: flex;
   width: max-content;
@@ -456,8 +633,15 @@
   .animate-water-sway,
   .animate-water-caustic,
   .animate-light-thread,
+  .animate-intro-halo,
+  .animate-light-sweep,
+  .animate-silk-ribbon,
+  .animate-bokeh-fg-a,
+  .animate-bokeh-fg-b,
   .animate-ken-burns-in,
   .animate-ken-burns-out,
+  .animate-finale-card,
+  .animate-card-beat,
   .animate-pin-shake {
     animation: none;
   }
