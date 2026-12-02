@@ -22,7 +22,7 @@ import {
 import { AppConfig, AppStage } from './types';
 import { gentleAmbientPlayer } from './utils/ambientAudio';
 import {
-  loadAllPhotoBlobsFromDb,
+  loadAllPhotoDataFromDb,
   loadAudioBlobFromDb,
   loadConfig,
   saveConfig,
@@ -38,6 +38,7 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig>(() => loadConfig());
   const [stage, setStage] = useState<AppStage>('locked');
   const [elapsedMs, setElapsedMs] = useState<number>(0);
+  const elapsedMsRef = useRef<number>(0);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
 
@@ -69,11 +70,13 @@ export default function App() {
     return config.audio.inlineDataUrl || null;
   });
 
-  // Quản lý nguồn ảnh nhị phân khôi phục từ IndexedDB (không lưu blob URL tạm vào localStorage)
+  // Quản lý nguồn ảnh vĩnh viễn khôi phục từ IndexedDB dạng Data URL tối ưu (không dùng blob URL tạm)
   const [resolvedPhotoSrcs, setResolvedPhotoSrcs] = useState<Record<string, string>>({});
-  const photoObjectUrlsRef = useRef<Record<string, string>>({});
+  const resolvedPhotoSrcsRef = useRef<Record<string, string>>({});
+  resolvedPhotoSrcsRef.current = resolvedPhotoSrcs;
 
   const [storageWarning, setStorageWarning] = useState<string>('');
+  const [audioPlaybackFallback, setAudioPlaybackFallback] = useState<boolean>(false);
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
 
   // Theo dõi ảnh trước đó để thực hiện hiệu ứng chuyển ảnh mờ dần đan xen (crossfade) đồng bộ tạm dừng
@@ -87,6 +90,7 @@ export default function App() {
   const audioRimRef = useRef<HTMLDivElement | null>(null);
   const beatLevelRef = useRef<number>(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const loadedAudioSrcRef = useRef<string | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   const lastTickRef = useRef<number | null>(null);
 
@@ -94,36 +98,30 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const activeIds = new Set(config.photos.map((p) => p.id));
-    let changed = false;
 
-    Object.keys(photoObjectUrlsRef.current).forEach((id) => {
-      if (!activeIds.has(id)) {
-        URL.revokeObjectURL(photoObjectUrlsRef.current[id]);
-        delete photoObjectUrlsRef.current[id];
-        changed = true;
-      }
+    setResolvedPhotoSrcs((prev) => {
+      let pruned = false;
+      const next: Record<string, string> = {};
+      Object.entries(prev).forEach(([id, src]) => {
+        if (activeIds.has(id)) {
+          next[id] = src;
+        } else {
+          pruned = true;
+        }
+      });
+      return pruned ? next : prev;
     });
 
-    if (changed) {
-      setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
-    }
-
     const missingIds = config.photos
-      .filter((p) => p.storageKind === 'indexeddb' && !photoObjectUrlsRef.current[p.id])
+      .filter((p) => p.storageKind === 'indexeddb' && !resolvedPhotoSrcsRef.current[p.id])
       .map((p) => p.id);
 
     if (missingIds.length > 0) {
-      void loadAllPhotoBlobsFromDb(missingIds).then((blobs) => {
+      void loadAllPhotoDataFromDb(missingIds).then((loadedMap) => {
         if (cancelled) return;
-        let loadedAny = false;
-        Object.entries(blobs).forEach(([id, blob]) => {
-          if (!photoObjectUrlsRef.current[id]) {
-            photoObjectUrlsRef.current[id] = URL.createObjectURL(blob);
-            loadedAny = true;
-          }
-        });
-        if (loadedAny) {
-          setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
+        const loadedKeys = Object.keys(loadedMap);
+        if (loadedKeys.length > 0) {
+          setResolvedPhotoSrcs((prev) => ({ ...prev, ...loadedMap }));
         }
       });
     }
@@ -133,16 +131,10 @@ export default function App() {
     };
   }, [config.photos]);
 
-  useEffect(() => {
-    return () => {
-      Object.values(photoObjectUrlsRef.current).forEach((url) => URL.revokeObjectURL(url));
-      photoObjectUrlsRef.current = {};
-    };
-  }, []);
-
   // Khôi phục file nhạc từ IndexedDB hoặc link nhạc vĩnh viễn khi mở / tải lại trang (F5)
   useEffect(() => {
     let cancelled = false;
+    setAudioPlaybackFallback(false);
 
     if (config.audio.sourceType === 'url' && config.audio.url) {
       setCustomAudioUrl(config.audio.url);
@@ -151,7 +143,11 @@ export default function App() {
 
     if (config.audio.hasCustomAudio && config.audio.sourceType === 'upload' && !config.audio.inlineDataUrl) {
       void loadAudioBlobFromDb().then((blob) => {
-        if (cancelled || !blob) return;
+        if (cancelled) return;
+        if (!blob) {
+          setCustomAudioUrl(null);
+          return;
+        }
         const url = URL.createObjectURL(blob);
         if (objectUrlRef.current) {
           URL.revokeObjectURL(objectUrlRef.current);
@@ -191,9 +187,16 @@ export default function App() {
     }
   }, []);
 
-  // Điều khiển phát / tạm dừng âm thanh đồng bộ với trạng thái sân khấu (có fade-in khi mở màn Dạo đầu)
+  // Điều khiển phát / tạm dừng âm thanh đồng bộ với trạng thái sân khấu (có fade-in ở Dạo đầu & êm dịu ở Thiệp cuối)
   const syncAudioPlayback = useCallback(
-    (shouldPlay: boolean, muted: boolean, audioSrc: string | null, fadeIn = false) => {
+    (
+      shouldPlay: boolean,
+      muted: boolean,
+      audioSrc: string | null,
+      fadeIn = false,
+      targetVolume = 1,
+      useFallback = false
+    ) => {
       const audioEl = audioRef.current;
 
       if (!shouldPlay || muted) {
@@ -205,37 +208,69 @@ export default function App() {
         return;
       }
 
-      if (audioSrc && audioEl) {
+      if (audioSrc && audioEl && !useFallback) {
         gentleAmbientPlayer.stop();
-        const isSwitchingSource = audioEl.src !== audioSrc;
+        const currentAttrSrc = audioEl.getAttribute('src');
+        const isSwitchingSource =
+          loadedAudioSrcRef.current !== audioSrc || currentAttrSrc !== audioSrc;
+
         if (isSwitchingSource) {
+          loadedAudioSrcRef.current = audioSrc;
           audioEl.src = audioSrc;
         }
+
         gentleAmbientPlayer.attachAudioElement(audioEl);
         const shouldFade = fadeIn && (audioEl.paused || isSwitchingSource);
         if (shouldFade) {
-          gentleAmbientPlayer.fadeInAudioElement(audioEl, 2400);
+          gentleAmbientPlayer.fadeInAudioElement(audioEl, 2400, targetVolume);
+        } else if (Math.abs(audioEl.volume - targetVolume) > 0.02) {
+          gentleAmbientPlayer.setAudioElementVolume(
+            audioEl,
+            targetVolume,
+            audioEl.paused ? 350 : 1200
+          );
         }
-        void audioEl.play().catch(() => {
-          // Trình duyệt có thể chặn nếu chưa có thao tác trực tiếp; có thể bấm nút loa để bật lại
-        });
+
+        if (audioEl.paused || isSwitchingSource) {
+          void audioEl.play().catch(() => {
+            // Trình duyệt có thể chặn autoplay nếu chưa có thao tác trực tiếp; có thể bấm nút loa để bật lại
+          });
+        }
       } else {
         gentleAmbientPlayer.cancelAudioElementFade();
         if (audioEl && !audioEl.paused) {
           audioEl.pause();
         }
-        gentleAmbientPlayer.start(fadeIn ? 2.2 : 0.4);
+        gentleAmbientPlayer.start(fadeIn ? 2.2 : 0.4, 0.16 * targetVolume);
       }
     },
     []
   );
 
-  // Tự động đồng bộ audio khi stage, pause, mute hoặc nguồn nhạc thay đổi (phát liền mạch từ Dạo đầu -> 60 giây)
+  // Tự động đồng bộ audio khi stage, pause, mute hoặc nguồn nhạc thay đổi (liền mạch từ Dạo đầu -> 60s -> Thiệp cuối)
   useEffect(() => {
     const effectivelyPaused = isPaused || showEditorPinGate || showEditorModal;
-    const shouldPlay = (stage === 'intro' || stage === 'playing') && !effectivelyPaused;
-    syncAudioPlayback(shouldPlay, isMuted, customAudioUrl, false);
-  }, [stage, isPaused, isMuted, customAudioUrl, showEditorPinGate, showEditorModal, syncAudioPlayback]);
+    const shouldPlay =
+      (stage === 'intro' || stage === 'playing' || stage === 'finished') && !effectivelyPaused;
+    const targetVolume = stage === 'finished' ? 0.48 : 1;
+    syncAudioPlayback(
+      shouldPlay,
+      isMuted,
+      customAudioUrl,
+      false,
+      targetVolume,
+      audioPlaybackFallback
+    );
+  }, [
+    stage,
+    isPaused,
+    isMuted,
+    customAudioUrl,
+    audioPlaybackFallback,
+    showEditorPinGate,
+    showEditorModal,
+    syncAudioPlayback,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -263,14 +298,14 @@ export default function App() {
       const delta = now - prev;
       lastTickRef.current = now;
 
-      setElapsedMs((current) => {
-        const next = current + delta;
-        if (next >= TOTAL_DURATION_MS) {
-          setStage('finished');
-          return TOTAL_DURATION_MS;
-        }
-        return next;
-      });
+      const next = Math.min(TOTAL_DURATION_MS, elapsedMsRef.current + delta);
+      elapsedMsRef.current = next;
+      setElapsedMs(next);
+
+      if (next >= TOTAL_DURATION_MS) {
+        setStage('finished');
+        return;
+      }
 
       frameId = window.requestAnimationFrame(tick);
     };
@@ -376,14 +411,16 @@ export default function App() {
     crossfadeRemainingMsRef.current = 0;
     beatLevelRef.current = 0;
     setOutgoingPhotoIndex(null);
+    elapsedMsRef.current = 0;
     setElapsedMs(0);
     setIsPaused(false);
     setIsIntroExiting(false);
     introPhaseRef.current = { active: true, progress: 0, converging: false };
+    setAudioPlaybackFallback(false);
     setShowRunKey((k) => k + 1);
     setIntroRunKey((k) => k + 1);
     setStage('intro');
-    syncAudioPlayback(true, isMuted, customAudioUrl, true);
+    syncAudioPlayback(true, isMuted, customAudioUrl, true, 1, false);
   }, [customAudioUrl, isMuted, syncAudioPlayback]);
 
   // Chuyển cảnh lóe sáng hồng ấm áp (bloom crossfade) từ Phần dạo đầu sang màn hình 60 giây chính
@@ -394,6 +431,7 @@ export default function App() {
     prevPhotoIndexRef.current = 0;
     crossfadeRemainingMsRef.current = 0;
     setOutgoingPhotoIndex(null);
+    elapsedMsRef.current = 0;
     setElapsedMs(0);
     setIsPaused(false);
     setIsIntroExiting(true);
@@ -414,6 +452,7 @@ export default function App() {
     }
     setShowEditorModal(false);
     setShowEditorPinGate(false);
+    setAudioPlaybackFallback(false);
     prevPhotoIndexRef.current = 0;
     crossfadeRemainingMsRef.current = 0;
     beatLevelRef.current = 0;
@@ -428,6 +467,7 @@ export default function App() {
       }
     }
     setOutgoingPhotoIndex(null);
+    elapsedMsRef.current = 0;
     setElapsedMs(0);
     setIsPaused(false);
     setIsIntroExiting(false);
@@ -435,7 +475,7 @@ export default function App() {
     setShowRunKey((k) => k + 1);
     setIntroRunKey((k) => k + 1);
     setStage('intro');
-    syncAudioPlayback(true, isMuted, customAudioUrl, true);
+    syncAudioPlayback(true, isMuted, customAudioUrl, true, 1, false);
   }, [customAudioUrl, isMuted, syncAudioPlayback]);
 
   const handleReplay = useCallback(() => {
@@ -444,6 +484,7 @@ export default function App() {
       introExitTimerRef.current = null;
     }
     setIsIntroExiting(false);
+    setAudioPlaybackFallback(false);
     introPhaseRef.current = { active: false, progress: 1, converging: false };
     prevPhotoIndexRef.current = 0;
     crossfadeRemainingMsRef.current = 0;
@@ -459,11 +500,12 @@ export default function App() {
       }
     }
     setOutgoingPhotoIndex(null);
+    elapsedMsRef.current = 0;
     setElapsedMs(0);
     setIsPaused(false);
     setShowRunKey((k) => k + 1);
     setStage('playing');
-    syncAudioPlayback(true, isMuted, customAudioUrl, false);
+    syncAudioPlayback(true, isMuted, customAudioUrl, false, 1, false);
   }, [customAudioUrl, isMuted, syncAudioPlayback]);
 
   // Touch-to-pause trên sân khấu chính
@@ -472,13 +514,9 @@ export default function App() {
     setIsPaused((prev) => !prev);
   }, [stage, showEditorModal, showEditorPinGate]);
 
-  const handlePhotoBlobStored = useCallback((id: string, blob: Blob) => {
-    const prev = photoObjectUrlsRef.current[id];
-    if (prev) {
-      URL.revokeObjectURL(prev);
-    }
-    photoObjectUrlsRef.current[id] = URL.createObjectURL(blob);
-    setResolvedPhotoSrcs({ ...photoObjectUrlsRef.current });
+  const handlePhotosDataStored = useCallback((entries: Record<string, string>) => {
+    setResolvedPhotoSrcs((prev) => ({ ...prev, ...entries }));
+    setBrokenPhotoIds({});
   }, []);
 
   const handleAudioUpdated = useCallback((nextUrl: string | null) => {
@@ -488,6 +526,22 @@ export default function App() {
     }
     if (nextUrl && nextUrl.startsWith('blob:')) {
       objectUrlRef.current = nextUrl;
+    }
+    loadedAudioSrcRef.current = null;
+    setAudioPlaybackFallback(false);
+    setStorageWarning('');
+    if (audioRef.current) {
+      audioRef.current.pause();
+      if (!nextUrl) {
+        audioRef.current.removeAttribute('src');
+        audioRef.current.load();
+      } else {
+        try {
+          audioRef.current.currentTime = 0;
+        } catch {
+          // Bỏ qua nếu chưa sẵn sàng seek
+        }
+      }
     }
     setCustomAudioUrl(nextUrl);
   }, []);
@@ -518,6 +572,17 @@ export default function App() {
 
   const effectivelyPaused = isPaused || showEditorPinGate || showEditorModal;
 
+  // Giữ chỉ số crossfade an toàn khi người dùng thêm, xóa hoặc đổi thứ tự ảnh ngay trong lúc trình chiếu
+  useEffect(() => {
+    if (prevPhotoIndexRef.current >= config.photos.length) {
+      prevPhotoIndexRef.current = Math.max(0, config.photos.length - 1);
+    }
+    if (outgoingPhotoIndex !== null && outgoingPhotoIndex >= config.photos.length) {
+      crossfadeRemainingMsRef.current = 0;
+      setOutgoingPhotoIndex(null);
+    }
+  }, [config.photos.length, outgoingPhotoIndex]);
+
   // Kích hoạt hiệu ứng crossfade đan xen mỗi khi đổi sang ảnh tiếp theo (tạm dừng chính xác theo frame)
   useEffect(() => {
     if (stage !== 'playing') {
@@ -528,12 +593,17 @@ export default function App() {
     }
 
     if (prevPhotoIndexRef.current !== activePhotoIndex) {
-      const prevIdx = prevPhotoIndexRef.current;
+      const prevIdx = Math.min(prevPhotoIndexRef.current, Math.max(0, config.photos.length - 1));
       prevPhotoIndexRef.current = activePhotoIndex;
-      crossfadeRemainingMsRef.current = 1300;
-      setOutgoingPhotoIndex(prevIdx);
+      if (prevIdx !== activePhotoIndex) {
+        crossfadeRemainingMsRef.current = 1300;
+        setOutgoingPhotoIndex(prevIdx);
+      } else {
+        crossfadeRemainingMsRef.current = 0;
+        setOutgoingPhotoIndex(null);
+      }
     }
-  }, [activePhotoIndex, stage]);
+  }, [activePhotoIndex, config.photos.length, stage]);
 
   useEffect(() => {
     if (stage !== 'playing' || outgoingPhotoIndex === null || effectivelyPaused) {
@@ -628,7 +698,22 @@ export default function App() {
       />
 
       {/* Thẻ audio ẩn phục vụ phát nhạc nền (tự tách riêng khi dùng link ngoài để tránh CORS chặn âm thanh) */}
-      <audio key={audioElementKey} ref={audioRef} loop preload="auto" playsInline />
+      <audio
+        key={audioElementKey}
+        ref={audioRef}
+        loop
+        preload="auto"
+        playsInline
+        onError={() => {
+          if (!customAudioUrl) return;
+          gentleAmbientPlayer.cancelAudioElementFade();
+          loadedAudioSrcRef.current = null;
+          setAudioPlaybackFallback(true);
+          setStorageWarning(
+            'Không thể phát tệp hoặc đường dẫn nhạc đã chọn. Ứng dụng tự chuyển sang giai điệu piano dịu êm mặc định.'
+          );
+        }}
+      />
 
       {stage === 'locked' && (
         <PasscodeGate
@@ -1216,7 +1301,7 @@ export default function App() {
           resolvedPhotoSrcs={resolvedPhotoSrcs}
           resolvedAudioUrl={customAudioUrl}
           onSaveConfig={handleSaveConfig}
-          onPhotoBlobStored={handlePhotoBlobStored}
+          onPhotosDataStored={handlePhotosDataStored}
           onAudioUpdated={handleAudioUpdated}
           onReplayIntro={handleReplayIntro}
           onClose={() => setShowEditorModal(false)}

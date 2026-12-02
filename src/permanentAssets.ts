@@ -23,7 +23,7 @@ import defaultEveningSkyImg from './assets/images/memory_evening_sky_17961314307
  * ============================================================================
  */
 
-export const DEFAULT_PERMANENT_MUSIC_URL: string = '';
+export const DEFAULT_PERMANENT_MUSIC_URL: string = '/assets/aistudio/H_nh_ph_c___n_s__b155998e.mp3';
 
 export const DEFAULT_PERMANENT_PHOTOS: MemoryPhoto[] = [
   {

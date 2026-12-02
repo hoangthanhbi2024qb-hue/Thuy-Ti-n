@@ -42,6 +42,10 @@ export function isValidMediaUrl(raw: string): boolean {
   }
 }
 
+export function hasDefaultPermanentMusic(): boolean {
+  return DEFAULT_PERMANENT_MUSIC_URL.trim().length > 0;
+}
+
 export function getDefaultAudioMetadata(): AudioMetadata {
   const defaultMusic = DEFAULT_PERMANENT_MUSIC_URL.trim();
   if (defaultMusic) {
@@ -214,12 +218,16 @@ export function loadConfig(): AppConfig {
           mimeType: rawAudio.mimeType || 'audio/mpeg',
           inlineDataUrl: rawAudio.inlineDataUrl,
         };
-      } else if (rawAudio.sourceType === 'default' && !defaultAudio.url) {
+      } else if (
+        rawAudio.sourceType === 'default' &&
+        (rawAudio.preferDefaultSynth || !defaultAudio.url)
+      ) {
         audio = {
           sourceType: 'default',
           hasCustomAudio: false,
           fileName: '',
           mimeType: '',
+          preferDefaultSynth: Boolean(rawAudio.preferDefaultSynth),
         };
       }
     }
@@ -256,65 +264,196 @@ export function saveConfig(config: AppConfig): boolean {
   }
 }
 
-/**
- * Tối ưu ảnh tải lên từ thiết bị thành Blob chất lượng cao (tối đa 1600px)
- * để lưu vĩnh viễn vào IndexedDB mà không bị giới hạn 5MB của localStorage.
- */
-export function optimizeImageFileToBlob(
-  file: File,
-  maxDimension = 1600,
-  quality = 0.88
-): Promise<Blob> {
+export interface OptimizedImageResult {
+  dataUrl: string;
+  byteSize: number;
+  width: number;
+  height: number;
+  wasCompressed: boolean;
+}
+
+const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|gif|bmp|avif|svg)$/i;
+
+function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
-    const img = new Image();
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      reject(new Error('Tệp ảnh bị lỗi hoặc không được hỗ trợ.'));
-    };
-    img.onload = () => {
-      const { width, height } = img;
-      let targetWidth = width;
-      let targetHeight = height;
-
-      if (width > maxDimension || height > maxDimension) {
-        if (width >= height) {
-          targetWidth = maxDimension;
-          targetHeight = Math.round((height * maxDimension) / width);
-        } else {
-          targetHeight = maxDimension;
-          targetWidth = Math.round((width * maxDimension) / height);
-        }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`Không thể đọc dữ liệu từ tệp "${file.name}".`));
       }
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        URL.revokeObjectURL(objectUrl);
-        resolve(file);
-        return;
-      }
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-      URL.revokeObjectURL(objectUrl);
-
-      const mimeType =
-        file.type === 'image/png' && file.size < 1_200_000 ? 'image/png' : 'image/jpeg';
-      canvas.toBlob(
-        (blob) => {
-          resolve(blob || file);
-        },
-        mimeType,
-        quality
-      );
     };
-    img.src = objectUrl;
+    reader.onerror = () => {
+      reject(new Error(`Không thể đọc tệp "${file.name}".`));
+    };
+    reader.readAsDataURL(file);
   });
+}
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return dataUrl.length;
+  return Math.round(((dataUrl.length - commaIdx - 1) * 3) / 4);
+}
+
+function loadImageElement(src: string, fileName: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () =>
+      reject(new Error(`Tệp "${fileName}" bị lỗi hoặc không phải định dạng ảnh được trình duyệt hỗ trợ.`));
+    img.src = src;
+  });
+}
+
+export function isSupportedImageFile(file: File): boolean {
+  if (file.size <= 0) return false;
+  if (file.type && file.type.startsWith('image/')) return true;
+  return IMAGE_EXTENSION_RE.test(file.name);
+}
+
+/**
+ * Kiểm tra định dạng, nén nhẹ thông minh theo kích thước/dung lượng và trả về Data URL vĩnh viễn
+ * (không dùng link blob tạm thời URL.createObjectURL) để lưu trực tiếp vào IndexedDB.
+ */
+export async function optimizeImageFileToDataUrl(
+  file: File,
+  maxDimension = 1440,
+  targetMaxBytes = 580 * 1024
+): Promise<OptimizedImageResult> {
+  if (!isSupportedImageFile(file)) {
+    throw new Error(`Tệp "${file.name}" không phải hình ảnh hợp lệ.`);
+  }
+
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageElement(rawDataUrl, file.name);
+  const origWidth = img.naturalWidth || img.width;
+  const origHeight = img.naturalHeight || img.height;
+
+  if (origWidth <= 0 || origHeight <= 0) {
+    throw new Error(`Không thể xác định kích thước ảnh "${file.name}".`);
+  }
+
+  // Giữ nguyên ảnh GIF động hoặc ảnh web đã rất gọn nhẹ dưới ngưỡng
+  if (
+    (file.type === 'image/gif' && file.size <= 1_400_000) ||
+    (file.size <= 320 * 1024 && Math.max(origWidth, origHeight) <= maxDimension)
+  ) {
+    return {
+      dataUrl: rawDataUrl,
+      byteSize: file.size,
+      width: origWidth,
+      height: origHeight,
+      wasCompressed: false,
+    };
+  }
+
+  const renderResized = (limitDim: number): { canvas: HTMLCanvasElement; width: number; height: number } => {
+    let targetWidth = origWidth;
+    let targetHeight = origHeight;
+    if (origWidth > limitDim || origHeight > limitDim) {
+      if (origWidth >= origHeight) {
+        targetWidth = limitDim;
+        targetHeight = Math.max(1, Math.round((origHeight * limitDim) / origWidth));
+      } else {
+        targetHeight = limitDim;
+        targetWidth = Math.max(1, Math.round((origWidth * limitDim) / origHeight));
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Trình duyệt không hỗ trợ xử lý khung vẽ nén ảnh.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    const mayHaveAlpha = file.type === 'image/png' || file.type === 'image/webp';
+    if (!mayHaveAlpha) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
+    }
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    return { canvas, width: targetWidth, height: targetHeight };
+  };
+
+  const preferWebp = file.type === 'image/png' || file.type === 'image/webp';
+  const encodeCanvas = (canvas: HTMLCanvasElement, mime: string, quality: number): string => {
+    const out = canvas.toDataURL(mime, quality);
+    // Fallback sang JPEG nếu trình duyệt (ví dụ Safari cũ) không hỗ trợ xuất WebP
+    if (mime === 'image/webp' && !out.startsWith('data:image/webp')) {
+      const fallbackCanvas = document.createElement('canvas');
+      fallbackCanvas.width = canvas.width;
+      fallbackCanvas.height = canvas.height;
+      const fCtx = fallbackCanvas.getContext('2d');
+      if (fCtx) {
+        fCtx.fillStyle = '#FFFFFF';
+        fCtx.fillRect(0, 0, canvas.width, canvas.height);
+        fCtx.drawImage(canvas, 0, 0);
+        return fallbackCanvas.toDataURL('image/jpeg', quality);
+      }
+    }
+    return out;
+  };
+
+  const primary = renderResized(maxDimension);
+  const mimeType = preferWebp ? 'image/webp' : 'image/jpeg';
+  let bestDataUrl = encodeCanvas(primary.canvas, mimeType, 0.88);
+  let bestBytes = estimateDataUrlBytes(bestDataUrl);
+  let finalWidth = primary.width;
+  let finalHeight = primary.height;
+
+  // Nén thích ứng nhẹ nhàng nếu ảnh vẫn còn nặng để bảo vệ bộ nhớ trình duyệt
+  for (const q of [0.8, 0.72, 0.64]) {
+    if (bestBytes <= targetMaxBytes) break;
+    bestDataUrl = encodeCanvas(primary.canvas, mimeType, q);
+    bestBytes = estimateDataUrlBytes(bestDataUrl);
+  }
+
+  if (bestBytes > targetMaxBytes * 1.4 && maxDimension > 1080) {
+    const smaller = renderResized(1080);
+    const smallerUrl = encodeCanvas(smaller.canvas, mimeType, 0.78);
+    const smallerBytes = estimateDataUrlBytes(smallerUrl);
+    if (smallerBytes < bestBytes) {
+      bestDataUrl = smallerUrl;
+      bestBytes = smallerBytes;
+      finalWidth = smaller.width;
+      finalHeight = smaller.height;
+    }
+  }
+
+  return {
+    dataUrl: bestDataUrl,
+    byteSize: bestBytes,
+    width: finalWidth,
+    height: finalHeight,
+    wasCompressed: true,
+  };
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: string }).name || '';
+  const code = (err as { code?: number }).code;
+  return (
+    name === 'QuotaExceededError' ||
+    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    code === 22 ||
+    code === 1014
+  );
 }
 
 function openMediaDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      reject(new Error('Trình duyệt hiện tại không hỗ trợ IndexedDB để lưu ảnh vĩnh viễn.'));
+      return;
+    }
     const request = window.indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -326,76 +465,130 @@ function openMediaDatabase(): Promise<IDBDatabase> {
       }
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () =>
+      reject(new Error('Không thể mở bộ nhớ IndexedDB (có thể đang bị chặn ở chế độ ẩn danh).'));
   });
 }
 
+function blobToDataUrl(blob: Blob): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' && reader.result.startsWith('data:') ? reader.result : null);
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function normalizeStoredPhotoRecord(value: unknown): Promise<string | null> {
+  if (typeof value === 'string' && value.startsWith('data:')) {
+    return value;
+  }
+  if (value instanceof Blob) {
+    return blobToDataUrl(value);
+  }
+  return null;
+}
+
 /**
- * Lưu tệp ảnh nhị phân (Blob) vào IndexedDB theo ID ảnh.
+ * Lưu dữ liệu ảnh tối ưu (Data URL Base64) trực tiếp vào IndexedDB theo ID ảnh.
  */
-export async function savePhotoBlobToDb(id: string, blob: Blob): Promise<void> {
+export async function savePhotoDataToDb(id: string, dataUrl: string): Promise<void> {
   const db = await openMediaDatabase();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(PHOTO_STORE, 'readwrite');
-    tx.objectStore(PHOTO_STORE).put(blob, id);
+    tx.objectStore(PHOTO_STORE).put(dataUrl, id);
     tx.oncomplete = () => {
       db.close();
       resolve();
     };
     tx.onerror = () => {
+      const err = tx.error;
       db.close();
-      reject(tx.error);
+      if (isQuotaExceededError(err)) {
+        reject(
+          new Error(
+            'Bộ nhớ IndexedDB của trình duyệt đã đầy. Hãy xóa bớt ảnh cũ hoặc dùng link ảnh trực tiếp.'
+          )
+        );
+      } else {
+        reject(new Error('Không thể ghi dữ liệu ảnh vào IndexedDB.'));
+      }
+    };
+    tx.onabort = () => {
+      const err = tx.error;
+      db.close();
+      if (isQuotaExceededError(err)) {
+        reject(
+          new Error(
+            'Bộ nhớ IndexedDB của trình duyệt đã đầy. Hãy xóa bớt ảnh cũ hoặc dùng link ảnh trực tiếp.'
+          )
+        );
+      } else {
+        reject(new Error('Giao dịch lưu ảnh vào IndexedDB bị hủy.'));
+      }
     };
   });
 }
 
-export async function loadPhotoBlobFromDb(id: string): Promise<Blob | null> {
+export async function loadPhotoDataFromDb(id: string): Promise<string | null> {
   try {
     const db = await openMediaDatabase();
-    return new Promise((resolve) => {
+    const rawValue = await new Promise<unknown>((resolve) => {
       const tx = db.transaction(PHOTO_STORE, 'readonly');
       const req = tx.objectStore(PHOTO_STORE).get(id);
       req.onsuccess = () => {
         db.close();
-        resolve(req.result instanceof Blob ? req.result : null);
+        resolve(req.result);
       };
       req.onerror = () => {
         db.close();
         resolve(null);
       };
     });
+    return normalizeStoredPhotoRecord(rawValue);
   } catch {
     return null;
   }
 }
 
-export async function loadAllPhotoBlobsFromDb(ids: string[]): Promise<Record<string, Blob>> {
+export async function loadAllPhotoDataFromDb(ids: string[]): Promise<Record<string, string>> {
   if (ids.length === 0) return {};
   try {
     const db = await openMediaDatabase();
-    return new Promise((resolve) => {
-      const result: Record<string, Blob> = {};
+    const rawEntries = await new Promise<Array<[string, unknown]>>((resolve) => {
+      const entries: Array<[string, unknown]> = [];
       const tx = db.transaction(PHOTO_STORE, 'readonly');
       const store = tx.objectStore(PHOTO_STORE);
 
       ids.forEach((id) => {
         const req = store.get(id);
         req.onsuccess = () => {
-          if (req.result instanceof Blob) {
-            result[id] = req.result;
+          if (req.result !== undefined) {
+            entries.push([id, req.result]);
           }
         };
       });
 
       tx.oncomplete = () => {
         db.close();
-        resolve(result);
+        resolve(entries);
       };
       tx.onerror = () => {
         db.close();
-        resolve(result);
+        resolve(entries);
       };
     });
+
+    const result: Record<string, string> = {};
+    for (const [id, value] of rawEntries) {
+      const normalized = await normalizeStoredPhotoRecord(value);
+      if (normalized) {
+        result[id] = normalized;
+      }
+    }
+    return result;
   } catch {
     return {};
   }
@@ -441,21 +634,85 @@ export async function clearAllPhotoBlobsFromDb(): Promise<void> {
   }
 }
 
+const AUDIO_EXTENSION_RE = /\.(mp3|wav|m4a|aac|ogg|flac|webm|opus)$/i;
+
+export function inferAudioMimeType(file: File): string {
+  if (file.type && file.type.startsWith('audio/')) {
+    return file.type;
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+  if (lower.endsWith('.ogg') || lower.endsWith('.opus')) return 'audio/ogg';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.webm')) return 'audio/webm';
+  return 'audio/mpeg';
+}
+
+export function isSupportedAudioFile(file: File): boolean {
+  if (file.size <= 0) return false;
+  if (file.type && file.type.startsWith('audio/')) return true;
+  return AUDIO_EXTENSION_RE.test(file.name);
+}
+
+interface StoredAudioRecord {
+  buffer: ArrayBuffer;
+  mimeType: string;
+  fileName: string;
+  size: number;
+  updatedAt: number;
+}
+
 /**
- * Lưu tệp nhạc nền vào IndexedDB (hỗ trợ tệp MP3/WAV/M4A dung lượng lớn bền vững qua các lần tải lại trang).
+ * Lưu dữ liệu nhị phân tệp nhạc nền (ArrayBuffer + MIME) vào IndexedDB
+ * để phát vĩnh viễn qua các lần F5 / mở lại trình duyệt mà không dùng link blob tạm trong localStorage.
  */
-export async function saveAudioBlobToDb(blob: Blob): Promise<void> {
+export async function saveAudioBlobToDb(blob: Blob, fileName = 'nhac-nen.mp3'): Promise<void> {
+  const mimeType =
+    blob instanceof File ? inferAudioMimeType(blob) : blob.type || 'audio/mpeg';
+  const buffer = await blob.arrayBuffer();
+  const record: StoredAudioRecord = {
+    buffer,
+    mimeType,
+    fileName,
+    size: blob.size,
+    updatedAt: Date.now(),
+  };
+
   const db = await openMediaDatabase();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(AUDIO_STORE, 'readwrite');
-    tx.objectStore(AUDIO_STORE).put(blob, AUDIO_RECORD_KEY);
+    tx.objectStore(AUDIO_STORE).put(record, AUDIO_RECORD_KEY);
     tx.oncomplete = () => {
       db.close();
       resolve();
     };
     tx.onerror = () => {
+      const err = tx.error;
       db.close();
-      reject(tx.error);
+      if (isQuotaExceededError(err)) {
+        reject(
+          new Error(
+            'Bộ nhớ IndexedDB đã đầy không thể lưu file nhạc này. Hãy chọn file MP3/M4A gọn hơn hoặc dùng link nhạc trực tiếp.'
+          )
+        );
+      } else {
+        reject(new Error('Không thể lưu tệp âm thanh vào IndexedDB.'));
+      }
+    };
+    tx.onabort = () => {
+      const err = tx.error;
+      db.close();
+      if (isQuotaExceededError(err)) {
+        reject(
+          new Error(
+            'Bộ nhớ IndexedDB đã đầy không thể lưu file nhạc này. Hãy chọn file MP3/M4A gọn hơn hoặc dùng link nhạc trực tiếp.'
+          )
+        );
+      } else {
+        reject(new Error('Giao dịch lưu nhạc vào IndexedDB bị hủy.'));
+      }
     };
   });
 }
@@ -468,7 +725,22 @@ export async function loadAudioBlobFromDb(): Promise<Blob | null> {
       const req = tx.objectStore(AUDIO_STORE).get(AUDIO_RECORD_KEY);
       req.onsuccess = () => {
         db.close();
-        resolve(req.result instanceof Blob ? req.result : null);
+        const result = req.result as unknown;
+        if (result instanceof Blob) {
+          resolve(result);
+          return;
+        }
+        if (
+          result &&
+          typeof result === 'object' &&
+          'buffer' in result &&
+          (result as StoredAudioRecord).buffer instanceof ArrayBuffer
+        ) {
+          const rec = result as StoredAudioRecord;
+          resolve(new Blob([rec.buffer], { type: rec.mimeType || 'audio/mpeg' }));
+          return;
+        }
+        resolve(null);
       };
       req.onerror = () => {
         db.close();

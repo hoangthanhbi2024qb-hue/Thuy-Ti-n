@@ -132,8 +132,12 @@ class GentleAmbientPlayer {
     subOsc.stop(now + duration + 0.05);
   }
 
-  public start(fadeInSeconds = 2.2): void {
-    if (this.isPlaying) return;
+  public start(fadeInSeconds = 2.2, targetGain = 0.16): void {
+    const clampedTarget = Math.min(0.24, Math.max(0.01, targetGain));
+    if (this.isPlaying) {
+      this.setSynthGain(clampedTarget, Math.max(0.4, fadeInSeconds));
+      return;
+    }
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
 
@@ -141,9 +145,9 @@ class GentleAmbientPlayer {
     this.masterGain.gain.cancelScheduledValues(now);
     if (fadeInSeconds > 0) {
       this.masterGain.gain.setValueAtTime(0.0005, now);
-      this.masterGain.gain.linearRampToValueAtTime(0.16, now + fadeInSeconds);
+      this.masterGain.gain.linearRampToValueAtTime(clampedTarget, now + fadeInSeconds);
     } else {
-      this.masterGain.gain.setValueAtTime(0.16, now);
+      this.masterGain.gain.setValueAtTime(clampedTarget, now);
     }
 
     this.isPlaying = true;
@@ -160,6 +164,15 @@ class GentleAmbientPlayer {
     this.timerId = window.setInterval(tick, 750);
   }
 
+  public setSynthGain(targetGain: number, fadeSeconds = 1.0): void {
+    if (!this.ctx || !this.masterGain || !this.isPlaying) return;
+    const clamped = Math.min(0.24, Math.max(0.01, targetGain));
+    const now = this.ctx.currentTime;
+    this.masterGain.gain.cancelScheduledValues(now);
+    this.masterGain.gain.setValueAtTime(Math.max(0.0005, this.masterGain.gain.value), now);
+    this.masterGain.gain.linearRampToValueAtTime(clamped, now + Math.max(0.08, fadeSeconds));
+  }
+
   public stop(): void {
     this.isPlaying = false;
     if (this.timerId !== null) {
@@ -169,14 +182,65 @@ class GentleAmbientPlayer {
   }
 
   /**
+   * Điều chỉnh âm lượng thẻ <audio> mượt mà (hoặc tức thì khi durationMs <= 0)
+   * giúp không bị kẹt âm lượng nhỏ khi tạm dừng/tiếp tục hoặc dịu xuống ở màn kết thúc.
+   */
+  public setAudioElementVolume(
+    audioEl: HTMLAudioElement | null,
+    targetVolume: number,
+    durationMs = 0
+  ): void {
+    if (!audioEl || typeof window === 'undefined') return;
+    this.cancelAudioElementFade();
+
+    const clampedTarget = Math.min(1, Math.max(0, targetVolume));
+    let startVolume = clampedTarget;
+    try {
+      startVolume = audioEl.volume;
+    } catch {
+      return;
+    }
+
+    if (durationMs <= 0 || Math.abs(startVolume - clampedTarget) < 0.01) {
+      try {
+        audioEl.volume = clampedTarget;
+      } catch {
+        // Bỏ qua nếu thiết bị iOS khóa volume phần cứng
+      }
+      return;
+    }
+
+    const startTime = performance.now();
+    const stepVolume = (now: number) => {
+      const t = Math.min(1, (now - startTime) / Math.max(1, durationMs));
+      const eased = 1 - Math.pow(1 - t, 2);
+      const nextVol = startVolume + (clampedTarget - startVolume) * eased;
+      try {
+        audioEl.volume = Math.min(1, Math.max(0, nextVol));
+      } catch {
+        this.audioFadeRafId = null;
+        return;
+      }
+      if (t < 1 && !audioEl.paused) {
+        this.audioFadeRafId = window.requestAnimationFrame(stepVolume);
+      } else {
+        this.audioFadeRafId = null;
+      }
+    };
+
+    this.audioFadeRafId = window.requestAnimationFrame(stepVolume);
+  }
+
+  /**
    * Hiệu ứng tăng dần âm lượng (audio fade-in) mượt mà cho thẻ <audio> khi bắt đầu phần dạo đầu.
    */
-  public fadeInAudioElement(audioEl: HTMLAudioElement | null, durationMs = 2400): void {
+  public fadeInAudioElement(
+    audioEl: HTMLAudioElement | null,
+    durationMs = 2400,
+    targetVolume = 1
+  ): void {
     if (!audioEl || typeof window === 'undefined') return;
-    if (this.audioFadeRafId !== null) {
-      window.cancelAnimationFrame(this.audioFadeRafId);
-      this.audioFadeRafId = null;
-    }
+    this.cancelAudioElementFade();
 
     try {
       audioEl.volume = 0.02;
@@ -184,12 +248,13 @@ class GentleAmbientPlayer {
       return;
     }
 
+    const clampedTarget = Math.min(1, Math.max(0.05, targetVolume));
     const startTime = performance.now();
     const stepVolume = (now: number) => {
       const t = Math.min(1, (now - startTime) / Math.max(1, durationMs));
       const eased = 1 - Math.pow(1 - t, 2.2);
       try {
-        audioEl.volume = Math.min(1, Math.max(0.02, eased));
+        audioEl.volume = Math.min(clampedTarget, Math.max(0.02, eased * clampedTarget));
       } catch {
         this.audioFadeRafId = null;
         return;

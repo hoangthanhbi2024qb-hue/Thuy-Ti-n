@@ -88,6 +88,7 @@ export const IntroStage: React.FC<IntroStageProps> = ({
   const [elapsedIntroMs, setElapsedIntroMs] = useState<number>(0);
   const [manualSkipConverging, setManualSkipConverging] = useState<boolean>(false);
 
+  const elapsedIntroRef = useRef<number>(0);
   const lastFrameRef = useRef<number | null>(null);
   const completedRef = useRef<boolean>(false);
   const skipTimerRef = useRef<number | null>(null);
@@ -142,17 +143,17 @@ export const IntroStage: React.FC<IntroStageProps> = ({
       const delta = now - prev;
       lastFrameRef.current = now;
 
-      setElapsedIntroMs((curr) => {
-        const next = curr + delta;
-        if (next >= totalIntroMs) {
-          if (!completedRef.current) {
-            completedRef.current = true;
-            onComplete();
-          }
-          return totalIntroMs;
+      const next = Math.min(totalIntroMs, elapsedIntroRef.current + delta);
+      elapsedIntroRef.current = next;
+      setElapsedIntroMs(next);
+
+      if (next >= totalIntroMs) {
+        if (!completedRef.current) {
+          completedRef.current = true;
+          onComplete();
         }
-        return next;
-      });
+        return;
+      }
 
       if (!completedRef.current) {
         rafId = window.requestAnimationFrame(tick);

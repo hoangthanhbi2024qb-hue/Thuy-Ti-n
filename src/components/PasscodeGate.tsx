@@ -25,6 +25,7 @@ export const PasscodeGate: React.FC<PasscodeGateProps> = ({
   onClose,
 }) => {
   const [pin, setPin] = useState<string>('');
+  const pinRef = useRef<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [isShaking, setIsShaking] = useState<boolean>(false);
   const resetTimerRef = useRef<number | null>(null);
@@ -45,41 +46,44 @@ export const PasscodeGate: React.FC<PasscodeGateProps> = ({
     }
     resetTimerRef.current = window.setTimeout(() => {
       setIsShaking(false);
+      pinRef.current = '';
       setPin('');
     }, 520);
   }, []);
 
   const handleDigit = useCallback(
     (digit: string) => {
-      if (isShaking) return;
+      if (isShaking || pinRef.current.length >= 4) return;
       setErrorMsg('');
 
-      setPin((prev) => {
-        if (prev.length >= 4) return prev;
-        const next = prev + digit;
-        if (next.length === 4) {
-          if (next === REQUIRED_PIN) {
-            // Gọi onUnlock ngay trong chu kỳ thao tác của người dùng để trình duyệt cho phép tự động phát nhạc
-            onUnlock();
-          } else {
-            window.setTimeout(() => triggerError(), 60);
-          }
+      const next = pinRef.current + digit;
+      pinRef.current = next;
+      setPin(next);
+
+      if (next.length === 4) {
+        if (next === REQUIRED_PIN) {
+          // Gọi onUnlock trực tiếp trong event handler để giữ thao tác người dùng mà không gọi trong state updater
+          onUnlock();
+        } else {
+          window.setTimeout(() => triggerError(), 60);
         }
-        return next;
-      });
+      }
     },
     [isShaking, onUnlock, triggerError]
   );
 
   const handleBackspace = useCallback(() => {
-    if (isShaking) return;
+    if (isShaking || pinRef.current.length === 0) return;
     setErrorMsg('');
-    setPin((prev) => prev.slice(0, -1));
+    const next = pinRef.current.slice(0, -1);
+    pinRef.current = next;
+    setPin(next);
   }, [isShaking]);
 
   const handleClear = useCallback(() => {
     if (isShaking) return;
     setErrorMsg('');
+    pinRef.current = '';
     setPin('');
   }, [isShaking]);
 

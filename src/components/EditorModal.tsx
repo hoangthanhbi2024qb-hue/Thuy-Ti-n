@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
+  Code2,
+  Copy,
   Database,
   ImagePlus,
   Link2,
@@ -14,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { AppConfig, MemoryPhoto } from '../types';
+import { DEFAULT_PERMANENT_MUSIC_URL } from '../permanentAssets';
 import {
   clearAllPhotoBlobsFromDb,
   clearAudioBlobFromDb,
@@ -24,10 +29,15 @@ import {
   deletePhotoBlobFromDb,
   extractFileNameFromUrl,
   getDefaultAudioMetadata,
+  hasDefaultPermanentMusic,
+  inferAudioMimeType,
+  isSupportedAudioFile,
+  isSupportedImageFile,
   isValidMediaUrl,
-  optimizeImageFileToBlob,
+  loadPhotoDataFromDb,
+  optimizeImageFileToDataUrl,
   saveAudioBlobToDb,
-  savePhotoBlobToDb,
+  savePhotoDataToDb,
 } from '../utils/storage';
 
 interface EditorModalProps {
@@ -35,7 +45,7 @@ interface EditorModalProps {
   resolvedPhotoSrcs: Record<string, string>;
   resolvedAudioUrl: string | null;
   onSaveConfig: (next: AppConfig) => void;
-  onPhotoBlobStored: (id: string, blob: Blob) => void;
+  onPhotosDataStored: (entries: Record<string, string>) => void;
   onAudioUpdated: (audioUrl: string | null) => void;
   onReplayIntro: () => void;
   onClose: () => void;
@@ -48,7 +58,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   resolvedPhotoSrcs,
   resolvedAudioUrl,
   onSaveConfig,
-  onPhotoBlobStored,
+  onPhotosDataStored,
   onAudioUpdated,
   onReplayIntro,
   onClose,
@@ -64,6 +74,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [exportedPhotoCode, setExportedPhotoCode] = useState<string>('');
+  const [exportedMusicCode, setExportedMusicCode] = useState<string>('');
+  const [showImportPanel, setShowImportPanel] = useState<boolean>(false);
+  const [importText, setImportText] = useState<string>('');
 
   // Quản lý nghe thử nhạc ngay trong bảng cài đặt
   const [previewPlayingUrl, setPreviewPlayingUrl] = useState<string | null>(null);
@@ -126,6 +140,58 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       });
   };
 
+  const probeAudioFilePlayability = (file: File): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      const probeUrl = URL.createObjectURL(file);
+      const probeEl = new Audio();
+      probeEl.preload = 'metadata';
+
+      let settled = false;
+      const cleanup = () => {
+        probeEl.onloadedmetadata = null;
+        probeEl.onerror = null;
+        probeEl.removeAttribute('src');
+        probeEl.load();
+        URL.revokeObjectURL(probeUrl);
+      };
+
+      const timerId = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        // Nếu quá 3.5 giây mà không báo lỗi định dạng vẫn cho phép lưu (một số file lớn giải mã chậm)
+        resolve();
+      }, 3500);
+
+      probeEl.onloadedmetadata = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timerId);
+        const duration = probeEl.duration;
+        cleanup();
+        if (Number.isFinite(duration) && duration <= 0) {
+          reject(new Error(`Tệp "${file.name}" không có dữ liệu âm thanh hợp lệ.`));
+          return;
+        }
+        resolve();
+      };
+
+      probeEl.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timerId);
+        cleanup();
+        reject(
+          new Error(
+            `Tệp "${file.name}" bị lỗi hoặc trình duyệt không hỗ trợ giải mã định dạng âm thanh này.`
+          )
+        );
+      };
+
+      probeEl.src = probeUrl;
+    });
+  };
+
   const showSavedNotice = (msg: string) => {
     setErrorMsg('');
     setStatusMessage(msg);
@@ -134,46 +200,87 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     }, 3400);
   };
 
-  // Xử lý tải ảnh trực tiếp từ thiết bị -> lưu nhị phân vĩnh viễn vào IndexedDB
+  // Xử lý tải nhiều ảnh từ thiết bị -> nén thông minh & lưu trực tiếp Data URL vào IndexedDB (không dùng link blob tạm)
   const handleUploadPhotos = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
     setIsProcessing(true);
     setErrorMsg('');
+    const added: MemoryPhoto[] = [];
+    const storedEntries: Record<string, string> = {};
+    const skippedNames: string[] = [];
+    const failedMessages: string[] = [];
+    let compressedCount = 0;
+
     try {
-      const added: MemoryPhoto[] = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (!file.type.startsWith('image/')) continue;
+        if (!isSupportedImageFile(file)) {
+          skippedNames.push(file.name);
+          continue;
+        }
 
-        const id = `upload-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        const blob = await optimizeImageFileToBlob(file);
-        await savePhotoBlobToDb(id, blob);
-        onPhotoBlobStored(id, blob);
+        try {
+          const optimized = await optimizeImageFileToDataUrl(file);
+          const id = `upload-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+          await savePhotoDataToDb(id, optimized.dataUrl);
+          storedEntries[id] = optimized.dataUrl;
+          if (optimized.wasCompressed) compressedCount += 1;
 
-        added.push({
-          id,
-          src: '',
-          caption: 'Khoảnh khắc đáng nhớ cùng vợ yêu',
-          sourceType: 'upload',
-          storageKind: 'indexeddb',
-          fileName: file.name,
-          fitMode: 'contain',
-        });
+          added.push({
+            id,
+            src: '',
+            caption: 'Khoảnh khắc đáng nhớ cùng vợ yêu',
+            sourceType: 'upload',
+            storageKind: 'indexeddb',
+            fileName: file.name,
+            fitMode: 'contain',
+          });
+        } catch (fileErr) {
+          const msg =
+            fileErr instanceof Error ? fileErr.message : `Không thể lưu tệp "${file.name}".`;
+          failedMessages.push(msg);
+          if (msg.includes('đã đầy')) {
+            break;
+          }
+        }
       }
 
-      if (added.length === 0) {
-        setErrorMsg('Vui lòng chọn tệp hình ảnh hợp lệ (JPG, PNG, WEBP).');
-      } else {
+      if (added.length > 0) {
+        onPhotosDataStored(storedEntries);
         onSaveConfig({
           ...config,
           photos: [...added, ...config.photos],
         });
-        showSavedNotice(`Đã lưu vĩnh viễn ${added.length} ảnh vào IndexedDB trên trình duyệt.`);
+        setExportedPhotoCode('');
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Không thể lưu ảnh vào IndexedDB.');
+
+      const warnings: string[] = [];
+      if (skippedNames.length > 0) {
+        warnings.push(
+          `Đã bỏ qua ${skippedNames.length} tệp không phải hình ảnh (${skippedNames.slice(0, 2).join(', ')}${skippedNames.length > 2 ? '...' : ''}).`
+        );
+      }
+      if (failedMessages.length > 0) {
+        warnings.push(failedMessages[0]);
+      }
+
+      if (added.length > 0) {
+        const summary =
+          compressedCount > 0
+            ? `Đã nén thông minh & lưu vĩnh viễn ${added.length} ảnh vào IndexedDB.`
+            : `Đã lưu vĩnh viễn ${added.length} ảnh vào IndexedDB.`;
+        if (warnings.length > 0) {
+          setErrorMsg(`${summary} Tuy nhiên: ${warnings.join(' ')}`);
+        } else {
+          showSavedNotice(summary);
+        }
+      } else {
+        setErrorMsg(
+          warnings.join(' ') || 'Vui lòng chọn tệp hình ảnh hợp lệ (JPG, PNG, WEBP, GIF...).'
+        );
+      }
     } finally {
       setIsProcessing(false);
       e.target.value = '';
@@ -206,7 +313,8 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     });
     setUrlInput('');
     setUrlCaption('');
-    showSavedNotice('Đã thêm liên kết ảnh vĩnh viễn và lưu vào bộ nhớ.');
+    setExportedPhotoCode('');
+    showSavedNotice('Đã thêm liên kết ảnh vĩnh viễn và cập nhật lên khung hình.');
   };
 
   const handleUpdateCaption = (id: string, caption: string) => {
@@ -214,6 +322,28 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       ...config,
       photos: config.photos.map((p) => (p.id === id ? { ...p, caption } : p)),
     });
+  };
+
+  const handleUpdatePhotoUrl = (id: string, nextUrl: string) => {
+    onSaveConfig({
+      ...config,
+      photos: config.photos.map((p) => (p.id === id ? { ...p, src: nextUrl } : p)),
+    });
+    setExportedPhotoCode('');
+  };
+
+  const handleMovePhoto = (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= config.photos.length) return;
+    const nextPhotos = [...config.photos];
+    const [moved] = nextPhotos.splice(index, 1);
+    nextPhotos.splice(targetIndex, 0, moved);
+    onSaveConfig({
+      ...config,
+      photos: nextPhotos,
+    });
+    setExportedPhotoCode('');
+    showSavedNotice(`Đã chuyển ảnh lên vị trí số ${targetIndex + 1} và đồng bộ ngay.`);
   };
 
   const handleRemovePhoto = async (id: string) => {
@@ -229,7 +359,8 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       ...config,
       photos: config.photos.filter((p) => p.id !== id),
     });
-    showSavedNotice('Đã xóa ảnh khỏi danh sách.');
+    setExportedPhotoCode('');
+    showSavedNotice('Đã xóa ảnh và cập nhật bộ sưu tập.');
   };
 
   const handleRestoreDefaultPhotos = async () => {
@@ -238,7 +369,158 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       ...config,
       photos: DEFAULT_PHOTOS,
     });
+    setExportedPhotoCode('');
     showSavedNotice('Đã khôi phục bộ ảnh mặc định.');
+  };
+
+  // Xuất mã cấu hình DEFAULT_PERMANENT_PHOTOS để chủ sở hữu dán vào đầu src/permanentAssets.ts trước khi deploy
+  const handleExportPhotoConfig = async () => {
+    setErrorMsg('');
+    setIsProcessing(true);
+    try {
+      const defaultImportSymbols: Record<string, string> = {
+        'default-1': 'defaultGoldenHourImg',
+        'default-2': 'defaultCoffeeMorningImg',
+        'default-3': 'defaultEveningSkyImg',
+      };
+
+      const itemLines: string[] = [];
+      for (const photo of config.photos) {
+        const defaultSymbol =
+          photo.sourceType === 'default' ? defaultImportSymbols[photo.id] : undefined;
+
+        let resolvedSrc = photo.src;
+        if (photo.storageKind === 'indexeddb') {
+          resolvedSrc =
+            resolvedPhotoSrcs[photo.id] || (await loadPhotoDataFromDb(photo.id)) || '';
+        }
+
+        const srcExpr = defaultSymbol ? defaultSymbol : JSON.stringify(resolvedSrc);
+        const storageKind = defaultSymbol
+          ? 'default'
+          : photo.sourceType === 'url'
+            ? 'url'
+            : 'inline';
+        const sourceType = defaultSymbol
+          ? 'default'
+          : photo.sourceType === 'url'
+            ? 'url'
+            : 'default';
+
+        itemLines.push(
+          [
+            '  {',
+            `    id: ${JSON.stringify(photo.id)},`,
+            `    src: ${srcExpr},`,
+            `    caption: ${JSON.stringify(photo.caption)},`,
+            `    sourceType: ${JSON.stringify(sourceType)},`,
+            `    storageKind: ${JSON.stringify(storageKind)},`,
+            `    fitMode: 'contain',`,
+            '  }',
+          ].join('\n')
+        );
+      }
+
+      const codeSnippet = `export const DEFAULT_PERMANENT_PHOTOS: MemoryPhoto[] = [\n${itemLines.join(',\n')}\n];`;
+      setExportedPhotoCode(codeSnippet);
+
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(codeSnippet);
+          showSavedNotice(
+            `Đã sao chép mã cấu hình của ${config.photos.length} ảnh vào bộ nhớ tạm.`
+          );
+          return;
+        } catch {
+          // Trình duyệt hoặc iframe hạn chế clipboard: giữ khung mã bên dưới để sao chép thủ công
+        }
+      }
+      showSavedNotice(
+        'Đã tạo mã cấu hình ảnh bên dưới. Vợ yêu hãy chọn tất cả và sao chép dán vào permanentAssets.ts.'
+      );
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // Nhập nhanh danh sách ảnh từ mã cấu hình JSON hoặc danh sách link (mỗi dòng 1 link)
+  const handleImportPhotoConfig = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = importText.trim();
+    if (!raw) {
+      setErrorMsg('Hãy dán mã cấu hình ảnh hoặc danh sách đường link ảnh để nhập.');
+      return;
+    }
+
+    const imported: MemoryPhoto[] = [];
+
+    // Thử phân tích nếu người dùng dán mảng JSON / đoạn export const DEFAULT_PERMANENT_PHOTOS = [...]
+    const arrayStart = raw.indexOf('[');
+    const arrayEnd = raw.lastIndexOf(']');
+    if (arrayStart !== -1 && arrayEnd > arrayStart) {
+      const candidate = raw.slice(arrayStart, arrayEnd + 1);
+      try {
+        const parsed = JSON.parse(candidate) as unknown;
+        if (Array.isArray(parsed)) {
+          parsed.forEach((item, idx) => {
+            if (!item || typeof item !== 'object') return;
+            const rec = item as Partial<MemoryPhoto>;
+            const src = typeof rec.src === 'string' ? rec.src.trim() : '';
+            if (!src || (!isValidMediaUrl(src) && !src.startsWith('data:image/'))) return;
+            const isData = src.startsWith('data:image/');
+            imported.push({
+              id: `import-${Date.now()}-${idx}`,
+              src,
+              caption:
+                typeof rec.caption === 'string' && rec.caption.trim()
+                  ? rec.caption.trim()
+                  : 'Khoảnh khắc ngọt ngào bên vợ yêu',
+              sourceType: isData ? 'default' : 'url',
+              storageKind: isData ? 'inline' : 'url',
+              fitMode: 'contain',
+            });
+          });
+        }
+      } catch {
+        // Sẽ fallback sang phân tích từng dòng URL bên dưới
+      }
+    }
+
+    if (imported.length === 0) {
+      const lines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      lines.forEach((line, idx) => {
+        if (isValidMediaUrl(line) || line.startsWith('data:image/')) {
+          const isData = line.startsWith('data:image/');
+          imported.push({
+            id: `import-line-${Date.now()}-${idx}`,
+            src: line,
+            caption: 'Khoảnh khắc ngọt ngào bên vợ yêu',
+            sourceType: isData ? 'default' : 'url',
+            storageKind: isData ? 'inline' : 'url',
+            fitMode: 'contain',
+          });
+        }
+      });
+    }
+
+    if (imported.length === 0) {
+      setErrorMsg(
+        'Không tìm thấy đường link ảnh (https://..., /media/...) hoặc dữ liệu ảnh hợp lệ trong nội dung đã dán.'
+      );
+      return;
+    }
+
+    onSaveConfig({
+      ...config,
+      photos: [...imported, ...config.photos],
+    });
+    setImportText('');
+    setShowImportPanel(false);
+    setExportedPhotoCode('');
+    showSavedNotice(`Đã nhập thành công ${imported.length} ảnh và đồng bộ ngay lên khung hình.`);
   };
 
   // Quản lý câu khen ngợi
@@ -336,16 +618,32 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     showSavedNotice('Đã khôi phục lời dạo đầu mặc định dành cho vợ yêu.');
   };
 
-  // Quản lý file nhạc nền tải từ thiết bị -> lưu trực tiếp Blob vào IndexedDB
+  // Quản lý file nhạc nền tải từ thiết bị -> kiểm tra hợp lệ và lưu nhị phân trực tiếp vào IndexedDB
   const handleUploadAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     stopPreviewAudio();
-    setIsProcessing(true);
     setErrorMsg('');
+
+    if (file.size <= 0) {
+      setErrorMsg(`Tệp "${file.name}" bị rỗng (0 KB). Vui lòng chọn file nhạc khác.`);
+      e.target.value = '';
+      return;
+    }
+
+    if (!isSupportedAudioFile(file)) {
+      setErrorMsg(
+        `Tệp "${file.name}" không đúng định dạng âm thanh (.mp3, .wav, .m4a, .aac, .ogg, .flac, .webm).`
+      );
+      e.target.value = '';
+      return;
+    }
+
+    setIsProcessing(true);
     try {
-      await saveAudioBlobToDb(file);
+      await probeAudioFilePlayability(file);
+      await saveAudioBlobToDb(file, file.name);
       const objectUrl = URL.createObjectURL(file);
 
       onSaveConfig({
@@ -354,13 +652,18 @@ export const EditorModal: React.FC<EditorModalProps> = ({
           sourceType: 'upload',
           hasCustomAudio: true,
           fileName: file.name,
-          mimeType: file.type || 'audio/mpeg',
+          mimeType: inferAudioMimeType(file),
         },
       });
       onAudioUpdated(objectUrl);
+      setMusicUrlInput('');
       showSavedNotice(`Đã lưu vĩnh viễn nhạc "${file.name}" vào IndexedDB.`);
-    } catch {
-      setErrorMsg('Không thể lưu tệp âm thanh vào IndexedDB. Hãy thử tệp MP3 hoặc M4A khác.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Không thể lưu tệp âm thanh vào IndexedDB. Hãy thử tệp MP3 hoặc M4A khác.'
+      );
     } finally {
       setIsProcessing(false);
       e.target.value = '';
@@ -400,6 +703,25 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   const handleClearAudio = async () => {
     stopPreviewAudio();
     await clearAudioBlobFromDb();
+
+    onSaveConfig({
+      ...config,
+      audio: {
+        sourceType: 'default',
+        hasCustomAudio: false,
+        fileName: '',
+        mimeType: '',
+        preferDefaultSynth: hasDefaultPermanentMusic(),
+      },
+    });
+    onAudioUpdated(null);
+    setMusicUrlInput('');
+    showSavedNotice('Đã xóa nhạc tùy chỉnh, chuyển về giai điệu piano dịu êm mặc định.');
+  };
+
+  const handleRestoreDefaultMusic = async () => {
+    stopPreviewAudio();
+    await clearAudioBlobFromDb();
     const defaultAudio = getDefaultAudioMetadata();
 
     onSaveConfig({
@@ -410,9 +732,26 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     setMusicUrlInput(defaultAudio.url || '');
     showSavedNotice(
       defaultAudio.url
-        ? 'Đã khôi phục link nhạc nền mặc định.'
-        : 'Đã xóa nhạc tùy chỉnh, dùng giai điệu piano dịu êm mặc định.'
+        ? 'Đã khôi phục link nhạc mặc định trong mã nguồn.'
+        : 'Đã khôi phục giai điệu piano dịu êm mặc định.'
     );
+  };
+
+  const handleCopyPermanentMusicSnippet = async () => {
+    const activeUrl =
+      config.audio.sourceType === 'url' && config.audio.url
+        ? config.audio.url
+        : musicUrlInput.trim() || '/media/nhac-nen.mp3';
+    const snippet = `export const DEFAULT_PERMANENT_MUSIC_URL: string = ${JSON.stringify(activeUrl)};`;
+    setExportedMusicCode(snippet);
+    try {
+      await navigator.clipboard.writeText(snippet);
+      showSavedNotice(
+        'Đã sao chép mã cấu hình nhạc mặc định (dán vào DEFAULT_PERMANENT_MUSIC_URL trong permanentAssets.ts).'
+      );
+    } catch {
+      showSavedNotice('Đã tạo mã cấu hình nhạc bên dưới để bạn sao chép thủ công.');
+    }
   };
 
   const handleRestoreAllDefaults = async () => {
@@ -480,7 +819,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
           <div className="flex sm:inline-flex items-center gap-1 p-1 bg-[#F9E3EC] rounded-xl w-full sm:w-fit overflow-x-auto">
             <button
               type="button"
-              onClick={() => setActiveTab('photos')}
+              onClick={() => {
+                stopPreviewAudio();
+                setActiveTab('photos');
+              }}
               className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'photos'
                   ? 'bg-white text-[#3B1724] shadow-xs'
@@ -491,7 +833,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('intro')}
+              onClick={() => {
+                stopPreviewAudio();
+                setActiveTab('intro');
+              }}
               className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'intro'
                   ? 'bg-white text-[#3B1724] shadow-xs'
@@ -502,7 +847,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('compliments')}
+              onClick={() => {
+                stopPreviewAudio();
+                setActiveTab('compliments');
+              }}
               className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'compliments'
                   ? 'bg-white text-[#3B1724] shadow-xs'
@@ -513,7 +861,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('messages')}
+              onClick={() => {
+                stopPreviewAudio();
+                setActiveTab('messages');
+              }}
               className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeTab === 'messages'
                   ? 'bg-white text-[#3B1724] shadow-xs'
@@ -561,10 +912,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                   <div>
                     <div className="flex items-center gap-2 text-sm font-semibold text-[#3B1724]">
                       <ImagePlus className="w-4 h-4 text-[#D6336C]" />
-                      <span>Chọn ảnh từ thiết bị (IndexedDB)</span>
+                      <span>Chọn nhiều ảnh từ thiết bị (IndexedDB)</span>
                     </div>
                     <p className="mt-1 text-xs text-[#7E4A5C] leading-relaxed">
-                      Ảnh tải lên được lưu trực tiếp dạng dữ liệu nhị phân vào IndexedDB, giữ nguyên sau khi tải lại trang (F5) và không làm đầy bộ nhớ.
+                      Ảnh được tự động kiểm tra, nén nhẹ thông minh và lưu trực tiếp dữ liệu tối ưu vào IndexedDB, bền vững qua F5 và không dùng link blob tạm thời.
                     </p>
                   </div>
                   <input
@@ -582,7 +933,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                     className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#D6336C] text-white text-xs sm:text-sm font-medium hover:bg-[#B82356] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
                   >
                     <Upload className="w-4 h-4" />
-                    <span>{isProcessing ? 'Đang lưu vào IndexedDB...' : 'Tải ảnh lên'}</span>
+                    <span>{isProcessing ? 'Đang nén & lưu IndexedDB...' : 'Tải ảnh lên'}</span>
                   </button>
                 </div>
 
@@ -611,7 +962,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                     />
                     <button
                       type="submit"
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#3B1724] text-white text-xs sm:text-sm font-medium hover:bg-[#542435] transition-colors shrink-0"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#3B1724] text-white text-xs sm:text-sm font-medium hover:bg-[#542435] transition-colors shrink-0 whitespace-nowrap"
                     >
                       Thêm link
                     </button>
@@ -620,29 +971,126 @@ export const EditorModal: React.FC<EditorModalProps> = ({
               </div>
 
               <div className="space-y-3">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <h3 className="text-sm font-semibold text-[#3B1724]">
-                    Danh sách ảnh đang trình chiếu
+                    Danh sách ảnh đang trình chiếu ({config.photos.length})
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => void handleRestoreDefaultPhotos()}
-                    className="text-xs text-[#7E4A5C] hover:text-[#D6336C] flex items-center gap-1.5 py-1"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Khôi phục ảnh mặc định</span>
-                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => void handleExportPhotoConfig()}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#F0C7D6] bg-[#FFF8FA] hover:bg-[#FFEBF2] text-xs font-medium text-[#8A1745] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-[#D6336C]" />
+                      <span>Sao chép mã cấu hình ảnh</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowImportPanel((v) => !v)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#F0C7D6] bg-white hover:bg-[#FFF8FA] text-xs font-medium text-[#3B1724] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Code2 className="w-3.5 h-3.5 text-[#D6336C]" />
+                      <span>{showImportPanel ? 'Đóng nhập mã' : 'Nhập mã / link'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleRestoreDefaultPhotos()}
+                      className="min-h-[38px] px-2.5 py-1.5 text-xs text-[#7E4A5C] hover:text-[#D6336C] flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Khôi phục mặc định</span>
+                    </button>
+                  </div>
                 </div>
+
+                {/* Khung hiển thị mã cấu hình ảnh vừa xuất để dễ dàng dán vào src/permanentAssets.ts */}
+                {exportedPhotoCode && (
+                  <div className="p-4 rounded-2xl border border-[#F0C7D6] bg-[#FFF8FA] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#3B1724]">
+                        Mã cấu hình vĩnh viễn (dán thay thế DEFAULT_PERMANENT_PHOTOS trong permanentAssets.ts)
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (navigator.clipboard?.writeText) {
+                              void navigator.clipboard.writeText(exportedPhotoCode).then(() => {
+                                showSavedNotice('Đã sao chép lại mã cấu hình ảnh.');
+                              });
+                            }
+                          }}
+                          className="text-xs font-medium text-[#D6336C] hover:underline"
+                        >
+                          Sao chép lại
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExportedPhotoCode('')}
+                          className="text-xs text-[#7E4A5C] hover:text-[#3B1724]"
+                        >
+                          Ẩn
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      readOnly
+                      rows={4}
+                      value={exportedPhotoCode}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#F0CCD9] font-mono text-[11px] text-[#3B1724] focus:outline-none focus:border-[#D6336C]"
+                    />
+                  </div>
+                )}
+
+                {/* Khung nhập danh sách link hoặc JSON cấu hình ảnh */}
+                {showImportPanel && (
+                  <form
+                    onSubmit={handleImportPhotoConfig}
+                    className="p-4 rounded-2xl border border-[#F0C7D6] bg-[#FFF8FA] space-y-2.5"
+                  >
+                    <label className="block text-xs font-semibold text-[#3B1724]">
+                      Dán danh sách link ảnh (mỗi dòng 1 link) hoặc mảng JSON cấu hình ảnh
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={importText}
+                      onChange={(e) => setImportText(e.target.value)}
+                      placeholder={'https://example.com/anh-1.jpg\nhttps://example.com/anh-2.jpg'}
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#F0CCD9] text-xs text-[#3B1724] placeholder:text-[#A87A8B] focus:outline-none focus:border-[#D6336C]"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowImportPanel(false)}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[#F0CCD9] bg-white text-xs font-medium text-[#7E4A5C]"
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="submit"
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#D6336C] text-white text-xs font-medium hover:bg-[#B82356]"
+                      >
+                        Áp dụng ngay
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 <div className="space-y-2.5">
                   {config.photos.map((photo, index) => {
                     const previewSrc = resolvedPhotoSrcs[photo.id] ?? photo.src;
+                    const isUrlPhoto = photo.sourceType === 'url';
                     return (
                       <div
                         key={photo.id}
                         className="p-3 rounded-2xl border border-[#F3D5DF] bg-white flex items-center gap-3"
                       >
-                        <div className="w-18 h-16 rounded-xl overflow-hidden bg-[#FFF2F6] border border-[#F3D5DF] flex items-center justify-center shrink-0">
+                        <div className="w-16 h-16 sm:w-18 sm:h-16 rounded-xl overflow-hidden bg-[#FFF2F6] border border-[#F3D5DF] flex items-center justify-center shrink-0">
                           {previewSrc ? (
                             <img
                               src={previewSrc}
@@ -663,7 +1111,16 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                             placeholder="Nhập chú thích kỷ niệm cho vợ yêu..."
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#FFF8FA] border border-transparent focus:border-[#F0CCD9] focus:bg-white text-xs sm:text-sm text-[#3B1724] focus:outline-none"
                           />
-                          <div className="text-[11px] text-[#8E596B] px-2.5 flex items-center gap-2">
+                          {isUrlPhoto && (
+                            <input
+                              type="text"
+                              value={photo.src}
+                              onChange={(e) => handleUpdatePhotoUrl(photo.id, e.target.value)}
+                              placeholder="https://example.com/anh-vo-yeu.jpg"
+                              className="w-full px-2.5 py-1 rounded-lg bg-[#FFF8FA] border border-[#F3D5DF] focus:border-[#D6336C] focus:bg-white text-[11px] font-mono text-[#6E3B4D] focus:outline-none"
+                            />
+                          )}
+                          <div className="text-[11px] text-[#8E596B] px-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                             <span>Ảnh {index + 1}</span>
                             <span aria-hidden="true">·</span>
                             <span>
@@ -673,17 +1130,46 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                                   ? 'Link ảnh vĩnh viễn'
                                   : 'Ảnh mặc định'}
                             </span>
+                            {photo.fileName && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate max-w-[160px]">{photo.fileName}</span>
+                              </>
+                            )}
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => void handleRemovePhoto(photo.id)}
-                          aria-label={`Xóa ảnh ${index + 1}`}
-                          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#8E596B] hover:text-[#B41E3A] hover:bg-[#FFF0F2] transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={index === 0}
+                            onClick={() => handleMovePhoto(index, -1)}
+                            aria-label={`Đưa ảnh ${index + 1} lên trước`}
+                            title="Đưa lên trước"
+                            className="min-h-[40px] min-w-[36px] flex items-center justify-center rounded-xl text-[#7E4A5C] hover:text-[#3B1724] hover:bg-[#FFF5F9] disabled:opacity-30 transition-colors"
+                          >
+                            <ArrowUp className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={index === config.photos.length - 1}
+                            onClick={() => handleMovePhoto(index, 1)}
+                            aria-label={`Đưa ảnh ${index + 1} xuống sau`}
+                            title="Đưa xuống sau"
+                            className="min-h-[40px] min-w-[36px] flex items-center justify-center rounded-xl text-[#7E4A5C] hover:text-[#3B1724] hover:bg-[#FFF5F9] disabled:opacity-30 transition-colors"
+                          >
+                            <ArrowDown className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRemovePhoto(photo.id)}
+                            aria-label={`Xóa ảnh ${index + 1}`}
+                            title="Xóa ảnh"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[#8E596B] hover:text-[#B41E3A] hover:bg-[#FFF0F2] transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -944,8 +1430,11 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                         {config.audio.sourceType === 'upload'
                           ? 'Lưu IndexedDB'
                           : config.audio.sourceType === 'url'
-                            ? 'Link vĩnh viễn'
-                            : 'Mặc định'}
+                            ? DEFAULT_PERMANENT_MUSIC_URL.trim() &&
+                              config.audio.url === DEFAULT_PERMANENT_MUSIC_URL.trim()
+                              ? 'Nhạc mặc định repo'
+                              : 'Link vĩnh viễn'
+                            : 'Piano mặc định'}
                       </span>
                     </div>
                     <div className="text-sm font-medium text-[#3B1724] truncate mt-0.5">
@@ -959,7 +1448,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       <button
                         type="button"
                         onClick={() => togglePreviewAudio(resolvedAudioUrl)}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs font-medium text-[#3B1724] hover:border-[#D6336C] transition-colors flex items-center gap-1.5"
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs font-medium text-[#3B1724] hover:border-[#D6336C] transition-colors flex items-center gap-1.5 whitespace-nowrap"
                       >
                         {previewPlayingUrl === resolvedAudioUrl ? (
                           <>
@@ -979,17 +1468,29 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleClearAudio()}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] text-xs font-medium text-[#7E4A5C] hover:text-[#B41E3A] hover:border-[#F8C8D0] transition-colors flex items-center gap-1.5"
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] text-xs font-medium text-[#7E4A5C] hover:text-[#B41E3A] hover:border-[#F8C8D0] transition-colors flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Xóa nhạc</span>
                       </button>
                     )}
 
+                    {hasDefaultPermanentMusic() &&
+                      config.audio.url !== DEFAULT_PERMANENT_MUSIC_URL.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRestoreDefaultMusic()}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs font-medium text-[#7E4A5C] hover:text-[#3B1724] hover:border-[#D6336C] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-[#D6336C]" />
+                          <span>Khôi phục nhạc mặc định</span>
+                        </button>
+                      )}
+
                     <input
                       ref={audioInputRef}
                       type="file"
-                      accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg"
+                      accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm"
                       onChange={handleUploadAudio}
                       className="hidden"
                     />
@@ -997,12 +1498,12 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       type="button"
                       disabled={isProcessing}
                       onClick={() => audioInputRef.current?.click()}
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D6336C] text-white text-xs sm:text-sm font-medium hover:bg-[#B82356] disabled:opacity-50 transition-colors flex items-center gap-2"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D6336C] text-white text-xs sm:text-sm font-medium hover:bg-[#B82356] disabled:opacity-50 transition-colors flex items-center gap-2 whitespace-nowrap"
                     >
                       <Upload className="w-4 h-4" />
                       <span>
                         {isProcessing
-                          ? 'Đang lưu...'
+                          ? 'Đang kiểm tra & lưu...'
                           : config.audio.sourceType === 'upload'
                             ? 'Đổi file nhạc'
                             : 'Chọn file từ máy'}
@@ -1047,7 +1548,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                       }
                       togglePreviewAudio(trimmed);
                     }}
-                    className="min-h-[40px] px-4 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs sm:text-sm font-medium text-[#3B1724] hover:border-[#D6336C] disabled:opacity-50 transition-colors flex items-center gap-1.5"
+                    className="min-h-[40px] px-4 py-2 rounded-xl border border-[#F0CCD9] bg-[#FFF8FA] text-xs sm:text-sm font-medium text-[#3B1724] hover:border-[#D6336C] disabled:opacity-50 transition-colors flex items-center gap-1.5 whitespace-nowrap"
                   >
                     {previewPlayingUrl === musicUrlInput.trim() && musicUrlInput.trim() !== '' ? (
                       <>
@@ -1063,12 +1564,41 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="min-h-[40px] px-5 py-2 rounded-xl bg-[#3B1724] text-white text-xs sm:text-sm font-medium hover:bg-[#542435] transition-colors"
+                    className="min-h-[40px] px-5 py-2 rounded-xl bg-[#3B1724] text-white text-xs sm:text-sm font-medium hover:bg-[#542435] transition-colors whitespace-nowrap"
                   >
                     Lưu link nhạc
                   </button>
                 </div>
               </form>
+
+              {/* Khu vực xuất mã cấu hình nhạc mặc định để gắn cứng khi deploy GitHub / Vercel */}
+              <div className="p-4 rounded-2xl border border-[#F3D5DF] bg-[#FFFDFB] space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="text-xs text-[#7E4A5C] leading-relaxed">
+                    <span className="font-semibold text-[#3B1724]">
+                      Gắn nhạc mặc định khi đẩy lên GitHub / Vercel:
+                    </span>{' '}
+                    Sao chép dòng cấu hình dưới đây và dán vào hằng số{' '}
+                    <code className="px-1 py-0.5 rounded bg-[#FFEBF2] text-[#8A1745]">
+                      DEFAULT_PERMANENT_MUSIC_URL
+                    </code>
+                    .
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPermanentMusicSnippet()}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#F0CCD9] bg-white text-xs font-medium text-[#3B1724] hover:border-[#D6336C] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[#D6336C]" />
+                    <span>Sao chép mã nhạc</span>
+                  </button>
+                </div>
+                {exportedMusicCode && (
+                  <pre className="p-3 rounded-xl bg-[#3B1724] text-[#FFE8F0] text-[11px] leading-relaxed overflow-x-auto select-all">
+                    {exportedMusicCode}
+                  </pre>
+                )}
+              </div>
             </div>
           )}
         </div>

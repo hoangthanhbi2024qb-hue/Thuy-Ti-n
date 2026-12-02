@@ -25,6 +25,8 @@ export interface AudioMetadata {
   url?: string;
   /** Giữ tương thích ngược với bản cũ nếu đã lưu inlineDataUrl trước đó */
   inlineDataUrl?: string;
+  /** Đánh dấu khi người dùng chủ động chuyển về piano mặc định dù repo có gắn sẵn nhạc */
+  preferDefaultSynth?: boolean;
 }
 
 export interface AppConfig {
